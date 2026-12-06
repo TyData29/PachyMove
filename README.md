@@ -27,6 +27,29 @@ pgaudit-runner analyze-logs --input-dir chemin/vers/logs --output output/connexi
 
 **Limite assumée** : avec `log_connections` seul, la sortie donne qui/quand/depuis où/quelle base — ni la durée de session (nécessite `log_disconnections`), ni le détail des actions/tables (nécessite `log_statement` ou `pgaudit`). Sortie JSON indexée par rôle, croisable avec `role_membership_tree` de `rights_audit.json` (jointure sur le nom de rôle). Toute ligne au format non reconnu est comptée et échantillonnée (`unparsed_sample`) plutôt que silencieusement ignorée — signal si le `log_line_prefix` réel diverge du défaut PostgreSQL supposé (`%m [%p] `).
 
+### Scripts de réorganisation (hors manifeste)
+
+`pgaudit-runner reorga-sql` écrit les scripts SQL d'une réorganisation de base (tables déplacées ou renommées, colonnes renommées) à partir des tables de correspondance stockées dans la base (schéma `cfg_reorga` par défaut). Le format de ces tables et le script qui les crée sont dans [qgis-pgservice-toolkit](https://github.com/TyData29/qgis-pgservice-toolkit) (`docs/format-correspondance.md`, `sql/correspondance.sql`), qui s'en sert aussi pour repointer les projets QGIS.
+
+```powershell
+pgaudit-runner reorga-sql --host srv-pg --user tydata --dbname sig [--schema cfg_reorga] [--lot eau] [--output-dir output/]
+```
+
+La commande lit la correspondance et le catalogue, et n'exécute rien. Elle écrit trois fichiers, à relire puis à passer avec `psql -X -v ON_ERROR_STOP=1 -f` :
+
+| Fichier | Contenu |
+|---|---|
+| `reorga_<base>_<horodatage>_appliquer.sql` | Crée les schémas manquants, renomme les colonnes, renomme et déplace les relations. À l'ancien emplacement, crée une vue de transition qui garde les anciens noms de colonnes, le même propriétaire et les mêmes droits : les projets QGIS pas encore repointés continuent de marcher, en lecture comme en saisie. |
+| `..._annuler.sql` | L'inverse exact. S'arrête sans rien faire si le script appliquer n'a pas été passé. |
+| `..._fin_transition.sql` | Supprime les vues de transition, une fois les projets repointés. Vérifier avant dans `pg_stat_statements` que plus personne ne les lit. |
+
+Chaque script tient en une transaction : une erreur annule tout.
+
+- **Arrêt sans rien écrire** si la correspondance ne colle pas à la base : relation ou colonne introuvable, nom d'arrivée déjà pris, deux relations vers la même destination, enchaînement (A vers B et B vers C), colonnes en double après renommage.
+- **À relire, en tête du script appliquer** : déclencheurs dont la fonction peut citer une colonne renommée, colonnes sans nouveau nom (conservées), colonnes renommées sur place (pas de vue de transition possible), cibles de profil qui n'existent pas encore (vues à créer avant le repointage), schémas créés (droits à poser), droits par colonne non reportés.
+- **Relance** : une relation déjà déplacée est ignorée et listée. `--lot` (répétable) limite le passage à un lot.
+- Seules les colonnes sans profil sont renommées physiquement. Les relations à signaler sans destination (suppression, archivage à décider) ne génèrent rien. Celles qui ont une destination sont déplacées sans vue de transition.
+
 ---
 
 ## Installation
@@ -232,7 +255,7 @@ Si au moins une requête déclare `expect_rows`, ou expose des colonnes `severit
 
 ## Limitations
 
-- L'outil est conçu pour l'audit et la génération de rapports, pas pour exécuter des migrations. Il ne modifie jamais la base.
+- L'outil est conçu pour l'audit et la génération de rapports, pas pour exécuter des migrations. Il ne modifie jamais la base : `reorga-sql` écrit des scripts à relire, sans les exécuter.
 - Par exemple, il n'est pas possible de comparer la matrice de droits à une cible YAML et générer les `GRANT`/`REVOKE` correctifs — c'est volontairement hors scope de l'audit des droits car nature différente (comparaison + génération de code, pas lecture seule + rapport). Cela pourra éventuellement devenir un outil séparé une fois une matrice réelle validée.
 
 ---

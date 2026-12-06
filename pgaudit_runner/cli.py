@@ -8,7 +8,9 @@ from typing import Optional
 
 import click
 
+from . import reorga
 from .collector import collect
+from .connection import open_connection, resolve_password
 from .log_analyzer import analyze_directory
 from .reporter import generate_dashboard, generate_report, render_html, report_stem
 
@@ -272,6 +274,65 @@ def dashboard_cmd(input_dir: Path, output_file: Optional[Path], max_rows: int) -
         raise
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
+
+
+@cli.command(name="reorga-sql")
+@click.option("--host", default=None, help="Hôte PostgreSQL")
+@click.option("--port", default=5432, show_default=True, type=int)
+@click.option("--user", default=None, help="Utilisateur PostgreSQL")
+@click.option("--service", default=None, help="Nom de service pg_service.conf")
+@click.option("--dbname", required=True, help="Base à réorganiser")
+@click.option("--schema", "schema_cfg", default="cfg_reorga", show_default=True,
+              help="Schéma des tables de correspondance")
+@click.option("--lot", "lots", multiple=True, help="Limiter aux relations de ce lot (répétable)")
+@click.option(
+    "--output-dir", "output_dir", default="output", show_default=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Dossier des scripts générés",
+)
+def reorga_sql_cmd(host, port, user, service, dbname, schema_cfg, lots, output_dir: Path) -> None:
+    """Génère les scripts SQL d'une réorganisation depuis les tables de correspondance.
+
+    Lit la correspondance et le catalogue, sans rien modifier. Écrit trois
+    fichiers : appliquer (renommages, déplacements, vues de transition aux
+    anciens noms), annuler (l'inverse) et fin_transition (suppression des vues
+    de transition). Les scripts sont à relire puis à passer avec psql.
+    """
+    try:
+        password = resolve_password(host, port, user, dbname, service=service)
+        with open_connection(host, port, user, dbname, service=service, password=password) as conn:
+            renommages, catalogue = reorga.charger(conn, schema_cfg)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    entete = (
+        f"Reorganisation de la base {dbname}, generee le {datetime.now():%d/%m/%Y %H:%M} "
+        f"par pgaudit-runner reorga-sql\n"
+        f"Correspondance : schema {schema_cfg}, lot(s) : {', '.join(lots) if lots else 'tous'}"
+    )
+    scripts = reorga.generer(renommages, catalogue, list(lots) or None, entete)
+
+    if scripts.erreurs:
+        click.echo("Correspondance incohérente avec la base, aucun script écrit :", err=True)
+        for e in scripts.erreurs:
+            click.echo(f"  - {e}", err=True)
+        raise SystemExit(2)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for nom, contenu in (("appliquer", scripts.appliquer), ("annuler", scripts.annuler),
+                         ("fin_transition", scripts.fin_transition)):
+        chemin = output_dir / f"reorga_{dbname}_{ts}_{nom}.sql"
+        chemin.write_text(contenu, encoding="utf-8")
+        click.echo(f"Écrit : {chemin}")
+    click.echo(
+        f"{scripts.nb_relations} relation(s), {scripts.nb_colonnes} colonne(s) renommée(s), "
+        f"{scripts.nb_vues} vue(s) de transition."
+    )
+    if scripts.avertissements:
+        click.echo(f"{len(scripts.avertissements)} point(s) à relire (en tête du script appliquer) :")
+        for a in scripts.avertissements:
+            click.echo(f"  - {a}")
 
 
 @cli.command(name="analyze-logs")
