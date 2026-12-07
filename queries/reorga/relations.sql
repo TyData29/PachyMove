@@ -5,7 +5,8 @@ SELECT n.nspname                          AS schema_,
        c.relkind::text                    AS type_objet,
        c.relowner::regrole::text          AS proprietaire,
        obj_description(c.oid, 'pg_class') AS commentaire,
-       c.relrowsecurity                   AS rls
+       c.relrowsecurity                   AS rls,
+       c.relispartition                   AS partition
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
