@@ -203,13 +203,10 @@ def charger(conn, schema_cfg: str = "reorga_cfg"):
     from psycopg import sql as pgsql
     from psycopg.rows import dict_row
 
-    from .reorga import _requete
+    from .reorga import _requete, verifier_format
 
     cur = conn.cursor(row_factory=dict_row)
-    if not cur.execute("select to_regclass(%s) is not null as ok",
-                       [pgsql.Identifier(schema_cfg, "relation").as_string(conn)]).fetchone()["ok"]:
-        raise RuntimeError(f"tables de correspondance absentes : creer le schema {schema_cfg} "
-                           f"avec sql/correspondance.sql (qgis-pgservice-toolkit)")
+    verifier_format(cur, schema_cfg)
     relations = {
         (l["schema_"], l["relation"]): RelationSource(l["schema_"], l["relation"], l["type_objet"],
                                                       partition=l["partition"])

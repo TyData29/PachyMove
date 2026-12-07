@@ -312,7 +312,7 @@ def reorga_sql_cmd(host, port, user, service, dbname, schema_cfg, lots, output_d
         f"par pgaudit-runner reorga-sql\n"
         f"Correspondance : schema {schema_cfg}, lot(s) : {', '.join(lots) if lots else 'tous'}"
     )
-    scripts = reorga.generer(renommages, catalogue, list(lots) or None, entete)
+    scripts = reorga.generer(renommages, catalogue, list(lots) or None, entete, schema_cfg)
 
     if scripts.erreurs:
         click.echo("Correspondance incohérente avec la base, aucun script écrit :", err=True)
