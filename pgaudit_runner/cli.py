@@ -9,7 +9,7 @@ from typing import Optional
 
 import click
 
-from . import reorga
+from . import reorga, reorga_proposition
 from .collector import collect
 from .connection import open_connection, resolve_password
 from .log_analyzer import analyze_directory
@@ -312,7 +312,7 @@ def reorga_sql_cmd(host, port, user, service, dbname, schema_cfg, lots, output_d
         f"par pgaudit-runner reorga-sql\n"
         f"Correspondance : schema {schema_cfg}, lot(s) : {', '.join(lots) if lots else 'tous'}"
     )
-    scripts = reorga.generer(renommages, catalogue, list(lots) or None, entete)
+    scripts = reorga.generer(renommages, catalogue, list(lots) or None, entete, schema_cfg)
 
     if scripts.erreurs:
         click.echo("Correspondance incohérente avec la base, aucun script écrit :", err=True)
@@ -336,6 +336,81 @@ def reorga_sql_cmd(host, port, user, service, dbname, schema_cfg, lots, output_d
         click.echo(f"{len(scripts.avertissements)} point(s) à relire (en tête du script appliquer) :")
         for a in scripts.avertissements:
             click.echo(f"  - {a}")
+
+
+def _source(valeur: str) -> tuple[str, str | None]:
+    actuel, _, arrivee = valeur.partition("=")
+    if not actuel:
+        raise click.BadParameter(f"{valeur!r} : attendu schema ou schema=schema_arrivee")
+    return actuel, arrivee or None
+
+
+@cli.command(name="reorga-proposer")
+@click.option("--host", default=None, help="Hôte PostgreSQL")
+@click.option("--port", default=5432, show_default=True, type=int)
+@click.option("--user", default=None, help="Utilisateur PostgreSQL")
+@click.option("--service", default=None, help="Nom de service pg_service.conf")
+@click.option("--dbname", required=True, help="Base à réorganiser")
+@click.option("--schema", "schema_cfg", default="reorga_cfg", show_default=True,
+              help="Schéma des tables de correspondance")
+@click.option("--source", "sources", multiple=True, required=True,
+              help="Schéma actuel, ou schéma=schéma_arrivée (répétable). "
+                   "Sans arrivée : le nom du schéma normalisé")
+@click.option("--lot", default=None, help="Lot des lignes ajoutées (défaut : le schéma d'arrivée)")
+@click.option(
+    "--output-dir", "output_dir", default="output", show_default=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Dossier du script généré",
+)
+def reorga_proposer_cmd(host, port, user, service, dbname, schema_cfg, sources, lot, output_dir: Path) -> None:
+    """Propose la correspondance des relations de quelques schémas.
+
+    Écrit un script SQL qui ajoute aux tables de correspondance une ligne par
+    relation des schémas --source (nom normalisé selon la charte, schéma
+    d'arrivée donné) et une ligne par colonne à renommer. Les relations déjà
+    présentes ne sont pas reprises. N'exécute rien : le script est à relire
+    puis à passer avec psql.
+    """
+    try:
+        couples = [_source(s) for s in sources]
+    except click.BadParameter as exc:
+        raise click.ClickException(str(exc)) from exc
+    try:
+        password = resolve_password(host, port, user, dbname, service=service)
+        with open_connection(host, port, user, dbname, service=service, password=password) as conn:
+            relations, existantes, destinations, mots_cles = reorga_proposition.charger(conn, schema_cfg)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    prop = reorga_proposition.proposer(couples, relations, existantes, destinations, lot)
+    if prop.erreurs:
+        click.echo("Aucun script écrit :", err=True)
+        for e in prop.erreurs:
+            click.echo(f"  - {e}", err=True)
+        raise SystemExit(2)
+    if not prop.relations:
+        click.echo(f"Rien à proposer : {len(prop.deja)} relation(s) déjà dans la correspondance, "
+                   f"{len(prop.ignorees)} partition(s) non reprise(s).")
+        return
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    entete = (
+        f"Proposition de correspondance pour la base {dbname}, generee le {datetime.now():%d/%m/%Y %H:%M} "
+        f"par pgaudit-runner reorga-proposer\n"
+        f"Schemas : {', '.join(f'{a} -> {b or reorga_proposition.normaliser(a)}' for a, b in couples)}"
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    base_fichier = re.sub(r"[^\w-]", "_", dbname)
+    chemin = output_dir / f"proposition_{base_fichier}_{ts}.sql"
+    chemin.write_text(reorga_proposition.script(prop, schema_cfg, mots_cles, entete), encoding="utf-8")
+    click.echo(f"Écrit : {chemin}")
+    a_voir = sum(1 for p in prop.relations if p.remarques)
+    click.echo(f"{len(prop.relations)} relation(s) proposée(s), dont {a_voir} avec une remarque, "
+               f"{prop.nb_colonnes} colonne(s) à renommer.")
+    if prop.deja:
+        click.echo(f"{len(prop.deja)} relation(s) déjà dans la correspondance, non reprise(s).")
+    if prop.ignorees:
+        click.echo(f"{len(prop.ignorees)} partition(s) non reprise(s).")
 
 
 @cli.command(name="analyze-logs")

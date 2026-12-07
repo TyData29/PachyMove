@@ -29,6 +29,21 @@ pgaudit-runner analyze-logs --input-dir chemin/vers/logs --output output/connexi
 
 ### Scripts de réorganisation (hors manifeste)
 
+`pgaudit-runner reorga-proposer` pré-remplit les tables de correspondance pour quelques schémas à la fois :
+
+```powershell
+pgaudit-runner reorga-proposer --host srv-pg --user tydata --dbname sig --source bd_carthage=ref_hydro --source referential=ref_admin [--lot pilote] [--schema reorga_cfg] [--output-dir output/]
+```
+
+- `--source schema=arrivee` (répétable) : toutes les relations du schéma vont dans le schéma d'arrivée. Sans `=arrivee`, le schéma d'arrivée est le nom du schéma normalisé.
+- Noms proposés selon une charte simple : minuscules, sans accent, lettres, chiffres et un seul `_`. Un nom déjà pris dans le schéma d'arrivée, ou déjà prévu dans la correspondance, reçoit un suffixe `_2`, `_3`...
+- Une ligne `colonne` par colonne dont le nom change à la normalisation. Deux colonnes qui donneraient le même nom ne sont pas renommées.
+- Les points à vérifier sont notés dans `relation.commentaire` : nom de plus de 30 caractères, date ou version dans le nom, nom de travail (`test`, `old`, `copie`...), vue, nom déjà pris, colonnes en double.
+- Lot : le schéma d'arrivée, ou `--lot`.
+- Les relations déjà dans la correspondance ne sont pas reprises, et les partitions non plus. Le script se relance sans écraser les corrections.
+
+La commande n'exécute rien. Elle écrit `proposition_<base>_<horodatage>.sql`, à relire puis à passer avec `psql -X -v ON_ERROR_STOP=1 -f`. La correspondance se corrige ensuite à la main (pgAdmin, QGIS) avant de générer les scripts.
+
 `pgaudit-runner reorga-sql` écrit les scripts SQL d'une réorganisation de base (tables déplacées ou renommées, colonnes renommées) à partir des tables de correspondance stockées dans la base (schéma `reorga_cfg` par défaut). Le format de ces tables et le script qui les crée sont dans [qgis-pgservice-toolkit](https://github.com/TyData29/qgis-pgservice-toolkit) (`docs/format-correspondance.md`, `sql/correspondance.sql`), qui s'en sert aussi pour repointer les projets QGIS.
 
 ```powershell
@@ -44,6 +59,8 @@ La commande lit la correspondance et le catalogue, et n'exécute rien. Elle écr
 | `..._fin_transition.sql` | Supprime les vues de transition, une fois les projets repointés, avec le même contrôle avant chaque suppression. Vérifier avant dans `pg_stat_statements` que plus personne ne les lit. |
 
 Chaque script tient en une transaction : une erreur annule tout.
+
+- **État** : chaque script met à jour la colonne `etat` des relations qu'il traite, dans sa transaction (`applique`, `a_faire` pour annuler, `termine` pour fin_transition). Les relations à l'état `termine` ne sont plus reprises dans les scripts, mais leurs noms d'arrivée restent contrôlés. Un état qui ne colle pas à la base (correspondance copiée depuis une autre base, par exemple) est signalé en tête du script appliquer. Les tables de correspondance doivent avoir la colonne `etat` (format 2) : relancer `sql/correspondance.sql` du toolkit l'ajoute.
 
 - **Arrêt sans rien écrire** si la correspondance ne colle pas à la base : relation ou colonne introuvable, relation ou colonne présente sur plusieurs lignes, nom d'arrivée déjà pris, aucun nom intermédiaire libre (en tenant compte des déplacements précédents du même script), deux relations vers la même destination, relation déjà appliquée en apparence mais destination sans les colonnes attendues, enchaînement (A vers B et B vers C), colonnes renommées en chaîne ou échangées, colonnes en double après renommage, relation avec sécurité par ligne avant PostgreSQL 15 (la vue de transition la contournerait).
 - **À relire, en tête du script appliquer** : déclencheurs dont la fonction peut citer une colonne renommée, colonnes sans nouveau nom (conservées), colonnes renommées sur place (pas de vue de transition possible), cibles de profil qui n'existent pas encore (vues à créer avant le repointage), schémas créés (droits à poser), droits par colonne non reportés.
