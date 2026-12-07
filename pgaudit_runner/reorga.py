@@ -1,6 +1,6 @@
 """Génération des scripts SQL d'une réorganisation de base, depuis les tables de correspondance.
 
-Lit les tables de correspondance (schéma cfg_reorga par défaut, format décrit dans
+Lit les tables de correspondance (schéma reorga_cfg par défaut, format décrit dans
 qgis-pgservice-toolkit, docs/format-correspondance.md) et le catalogue de la base,
 puis écrit trois scripts, sans rien exécuter :
 
@@ -492,7 +492,7 @@ def _requete(nom: str) -> str:
     return (QUERIES_DIR / nom).read_text(encoding="utf-8")
 
 
-def charger(conn, schema_cfg: str = "cfg_reorga") -> tuple[list[Renommage], Catalogue]:
+def charger(conn, schema_cfg: str = "reorga_cfg") -> tuple[list[Renommage], Catalogue]:
     """Lit les tables de correspondance et le catalogue. Lecture seule."""
     from psycopg import sql as pgsql
     from psycopg.rows import dict_row

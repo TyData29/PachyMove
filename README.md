@@ -29,10 +29,10 @@ pgaudit-runner analyze-logs --input-dir chemin/vers/logs --output output/connexi
 
 ### Scripts de réorganisation (hors manifeste)
 
-`pgaudit-runner reorga-sql` écrit les scripts SQL d'une réorganisation de base (tables déplacées ou renommées, colonnes renommées) à partir des tables de correspondance stockées dans la base (schéma `cfg_reorga` par défaut). Le format de ces tables et le script qui les crée sont dans [qgis-pgservice-toolkit](https://github.com/TyData29/qgis-pgservice-toolkit) (`docs/format-correspondance.md`, `sql/correspondance.sql`), qui s'en sert aussi pour repointer les projets QGIS.
+`pgaudit-runner reorga-sql` écrit les scripts SQL d'une réorganisation de base (tables déplacées ou renommées, colonnes renommées) à partir des tables de correspondance stockées dans la base (schéma `reorga_cfg` par défaut). Le format de ces tables et le script qui les crée sont dans [qgis-pgservice-toolkit](https://github.com/TyData29/qgis-pgservice-toolkit) (`docs/format-correspondance.md`, `sql/correspondance.sql`), qui s'en sert aussi pour repointer les projets QGIS.
 
 ```powershell
-pgaudit-runner reorga-sql --host srv-pg --user tydata --dbname sig [--schema cfg_reorga] [--lot eau] [--output-dir output/]
+pgaudit-runner reorga-sql --host srv-pg --user tydata --dbname sig [--schema reorga_cfg] [--lot eau] [--output-dir output/]
 ```
 
 La commande lit la correspondance et le catalogue, et n'exécute rien. Elle écrit trois fichiers, à relire puis à passer avec `psql -X -v ON_ERROR_STOP=1 -f` :

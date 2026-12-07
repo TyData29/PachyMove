@@ -283,7 +283,7 @@ def dashboard_cmd(input_dir: Path, output_file: Optional[Path], max_rows: int) -
 @click.option("--user", default=None, help="Utilisateur PostgreSQL")
 @click.option("--service", default=None, help="Nom de service pg_service.conf")
 @click.option("--dbname", required=True, help="Base à réorganiser")
-@click.option("--schema", "schema_cfg", default="cfg_reorga", show_default=True,
+@click.option("--schema", "schema_cfg", default="reorga_cfg", show_default=True,
               help="Schéma des tables de correspondance")
 @click.option("--lot", "lots", multiple=True, help="Limiter aux relations de ce lot (répétable)")
 @click.option(

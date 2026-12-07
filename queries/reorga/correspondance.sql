@@ -1,5 +1,5 @@
 -- Tables de correspondance (format : qgis-pgservice-toolkit, docs/format-correspondance.md).
--- {schema} est remplacé par le schéma des tables de correspondance (cfg_reorga par défaut).
+-- {schema} est remplacé par le schéma des tables de correspondance (reorga_cfg par défaut).
 -- Une ligne par relation, avec ses colonnes renommées valables pour toutes les cibles
 -- (lignes sans profil) et ses cibles de profil, en JSON.
 SELECT r.id,
