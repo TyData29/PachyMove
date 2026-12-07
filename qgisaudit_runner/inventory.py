@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from .database import iter_projets_en_base
+from .database import conninfo_affichable, iter_projets_en_base
 from .datasource import determine_mode_connexion
 from .qgis_project import LayerInfo, ProjectParseError, parse_project, parse_project_bytes
 
@@ -139,7 +139,7 @@ def _iter_projets(
             for chemin, nom, contenu in iter_projets_en_base(conninfo):
                 yield chemin, nom, lambda c=contenu, n=nom, ch=chemin: parse_project_bytes(c, n, ch)
         except Exception as e:  # base injoignable ou droits insuffisants : on continue
-            print(f"[ignoré] base {conninfo} : {e}", file=sys.stderr)
+            print(f"[ignoré] base {conninfo_affichable(conninfo)} : {e}", file=sys.stderr)
 
 
 def run_inventory(

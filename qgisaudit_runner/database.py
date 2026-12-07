@@ -10,6 +10,7 @@ from __future__ import annotations
 import getpass
 import sys
 from typing import Iterator
+from urllib.parse import quote, urlencode
 
 _SCHEMAS_SQL = """
 select table_schema
@@ -27,15 +28,32 @@ def _parametres(conninfo: str) -> dict[str, str]:
     return {k: str(v) for k, v in conninfo_to_dict(conninfo).items()}
 
 
+def conninfo_affichable(conninfo: str) -> str:
+    """Chaîne de connexion sans mot de passe, pour un message ou une invite."""
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    try:
+        p = conninfo_to_dict(conninfo)
+    except Exception:  # chaîne illisible : rien n'en est affiché
+        return "(chaine de connexion illisible)"
+    p.pop("password", None)
+    return make_conninfo("", **p)
+
+
 def chemin_projet(conninfo: str, schema: str, nom: str) -> str:
     """Chemin du projet au format d'URI de QGIS, sans utilisateur ni mot de
     passe : `postgresql:///?service=s&schema=x&project=nom`, ou
-    `postgresql://hote:port/?dbname=d&schema=x&project=nom`."""
+    `postgresql://hote:port/?dbname=d&schema=x&project=nom`. Les valeurs sont
+    encodées (espace en %20, & en %26...) : un nom de projet ou de schéma ne
+    peut pas ajouter de paramètre au chemin."""
     p = _parametres(conninfo)
     if p.get("service"):
-        return f"postgresql:///?service={p['service']}&schema={schema}&project={nom}"
-    return (f"postgresql://{p.get('host', '')}:{p.get('port', '5432')}/"
-            f"?dbname={p.get('dbname', '')}&schema={schema}&project={nom}")
+        debut, params = "postgresql:///", {"service": p["service"]}
+    else:
+        debut = f"postgresql://{quote(p.get('host', ''), safe='')}:{p.get('port', '5432')}/"
+        params = {"dbname": p.get("dbname", "")}
+    params.update(schema=schema, project=nom)
+    return f"{debut}?{urlencode(params, quote_via=quote, safe='')}"
 
 
 def _connecter(conninfo: str):
@@ -51,7 +69,7 @@ def _connecter(conninfo: str):
         message = str(exc).lower()
         if not sys.stdin.isatty() or ("password" not in message and "mot de passe" not in message):
             raise
-    return psycopg.connect(conninfo, password=getpass.getpass(f"Mot de passe ({conninfo}) : "), autocommit=True)
+    return psycopg.connect(conninfo, password=getpass.getpass(f"Mot de passe ({conninfo_affichable(conninfo)}) : "), autocommit=True)
 
 
 def iter_projets_en_base(conninfo: str) -> Iterator[tuple[str, str, bytes]]:

@@ -5,7 +5,7 @@
 -- dernier est une estimation du collecteur de stats qui peut rester à 0 sur
 -- une table peu modifiée jamais passée par ANALYZE — une table réellement
 -- pleine mais aux stats jamais rafraîchies était exclue à tort du classement
--- (constaté en pratique sur CCPCAM, cf. unused_indexes.sql).
+-- (cf. unused_indexes.sql).
 SELECT schemaname AS schema_,
        relname    AS relation,
        seq_scan,
