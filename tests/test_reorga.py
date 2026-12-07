@@ -115,7 +115,7 @@ def test_fin_transition():
     assert 'drop view if exists reseaux."Canalisation AEP";' in f
     assert 'drop view if exists reseaux."Secteur";' in f
     assert f.index("select 'eau.aep_secteur'::regclass;") < f.index('drop view if exists reseaux."Secteur";')
-    assert "ref.commune" not in f
+    assert "drop view if exists ref.commune" not in f
     assert "pg_stat_statements" in f
 
 
@@ -295,3 +295,46 @@ def test_etape_intermediaire():
     a = generer(renommages()[:1], cat).appliquer
     assert a.index('alter table reseaux."Canalisation AEP" set schema eau;') \
         < a.index('alter table eau."Canalisation AEP" rename to aep_canalisation;')
+
+
+def test_etat_mis_a_jour_par_chaque_script():
+    s = generer(renommages(), catalogue(), schema_cfg="Ma correspondance")
+    maj = 'update "Ma correspondance".relation set etat = {}, etat_le = now()'
+    cles = "where (ancien_schema, ancienne_table) in (values ('reseaux', 'Canalisation AEP'),"
+    for script, etat in ((s.appliquer, "'applique'"), (s.annuler, "'a_faire'"), (s.fin_transition, "'termine'")):
+        assert maj.format(etat) in script
+        assert cles in script
+        assert script.index(maj.format(etat)) < script.index("commit;")
+    # la relation a signaler sans destination n'est pas touchee
+    assert "('test', 'essai')" not in s.appliquer
+    # fin_transition : garde aussi sur les relations sans vue, avant de passer a termine
+    assert "select 'ref.commune'::regclass;" in s.fin_transition
+
+
+def test_relations_terminees_ignorees_mais_controlees():
+    r = renommages()
+    r[0].etat = "termine"
+    cat = catalogue({("eau", "aep_canalisation"): RelationCat("eau", "aep_canalisation", "r", colonnes=["id"])})
+    del cat.relations[("reseaux", "Canalisation AEP")]
+    s = generer(r, cat)
+    assert not s.erreurs
+    assert "Canalisation AEP" not in s.appliquer + s.annuler + s.fin_transition
+    # son nom d'arrivee reste pris
+    r.append(Renommage(5, "eau", "test", "essai", "eau", "aep_canalisation", "repointer"))
+    assert any("destination de plusieurs relations" in e for e in generer(r, cat).erreurs)
+    # un lot entierement termine : pas d'erreur, rien a faire
+    assert generer(r[:1], cat, lots=["eau"]).nb_relations == 0
+
+
+def test_etat_incoherent():
+    r = renommages()
+    r[1].etat = "applique"
+    s = generer(r, catalogue())
+    assert any("reseaux.Secteur : etat applique alors que la base n'a pas change" in a for a in s.avertissements)
+
+    cat = catalogue({("eau", "aep_canalisation"): RelationCat(
+        "eau", "aep_canalisation", "r", colonnes=["id", "diametre_mm", "date_pose", "commentaire_old", "geom"])})
+    cat.relations[("reseaux", "Canalisation AEP")] = RelationCat(
+        "reseaux", "Canalisation AEP", "v", commentaire="Vue de transition vers eau.aep_canalisation, a supprimer")
+    s = generer(renommages(), cat)
+    assert any("Canalisation AEP : etat a_faire alors que la base a deja change" in a for a in s.avertissements)

@@ -10,6 +10,9 @@ puis écrit trois scripts, sans rien exécuter :
 - annuler : l'inverse exact ;
 - fin_transition : supprime les vues de transition, une fois les projets repointés.
 
+Chaque script met à jour l'état des relations dans la correspondance (applique, a_faire,
+termine), dans sa transaction. Les relations à l'état termine ne sont plus reprises.
+
 Ne lit que les colonnes valables pour toutes les cibles (lignes de colonne sans
 profil) : ce sont les renommages physiques. Les cibles de profil sont des vues à
 créer à part ; le script signale celles qui n'existent pas.
@@ -66,6 +69,7 @@ class Renommage:
     action: str
     colonnes: list[tuple[str, str | None]] = field(default_factory=list)
     cibles: list[tuple[str | None, str, str]] = field(default_factory=list)  # profil, schéma, table
+    etat: str = "a_faire"  # a_faire, applique, termine
 
     @property
     def origine(self) -> tuple[str, str]:
@@ -164,13 +168,16 @@ def _ordre(r: Renommage, dest: tuple[str, str], occupes: set[tuple[str, str]]) -
 
 
 def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None = None,
-            entete: str = "") -> Scripts:
+            entete: str = "", schema_cfg: str = "reorga_cfg") -> Scripts:
+    """Les relations à l'état termine ne sont pas reprises dans les scripts, mais restent
+    dans les contrôles (noms d'arrivée, enchaînements)."""
     s = Scripts()
     q = Sql(cat.mots_cles)
-    choisis = [r for r in renommages if not lots or r.lot in lots]
-    if lots and not choisis:
+    dans_lots = [r for r in renommages if not lots or r.lot in lots]
+    if lots and not dans_lots:
         s.erreurs.append(f"aucune relation dans le(s) lot(s) {', '.join(lots)}")
         return s
+    choisis = [r for r in dans_lots if r.etat != "termine"]
 
     # Contrôles sur l'ensemble de la correspondance : une origine et une destination uniques,
     # pas d'enchaînement.
@@ -233,6 +240,9 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
                 continue
             s.avertissements.append(f"{ou} -> {nom_lisible(*dest)} : deja appliquee, reprise seulement "
                                     f"dans annuler et fin_transition")
+            if r.etat == "a_faire":
+                s.avertissements.append(f"{ou} : etat a_faire alors que la base a deja change, "
+                                        f"passe a applique par le script appliquer")
             effectifs = [(a, n) for a, n in renommees if n in arrivee.colonnes and a not in arrivee.colonnes]
             plans.append(_Plan(r, arrivee.type_objet, effectifs, renommer_avant, [] if transition else None,
                                [], None, applique=True))
@@ -317,6 +327,9 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
                     f"{ou} : la cible {nom_lisible(schema_c, table_c)} ({qui}) n'existe pas, "
                     f"vue a creer avant le repointage")
 
+        if r.etat == "applique" and (deplacement or effectifs):
+            s.avertissements.append(f"{ou} : etat applique alors que la base n'a pas change "
+                                    f"(correspondance copiee depuis une autre base ?)")
         if dest[0] not in cat.schemas and dest[0] not in schemas_a_creer:
             schemas_a_creer.append(dest[0])
         plans.append(_Plan(r, origine.type_objet, effectifs, renommer_avant, vue, origine.droits,
@@ -337,10 +350,23 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
         s.avertissements.append(f"schema {schema} cree : droits a poser avec le script des droits")
 
     s.appliquer = _script_appliquer(a_appliquer, schemas_a_creer, q, entete, s.avertissements, ignorees,
-                                    cat.version >= VERSION_SECURITY_INVOKER)
-    s.annuler = _script_annuler(plans, schemas_a_creer, q, entete)
-    s.fin_transition = _script_fin(plans, q, entete)
+                                    cat.version >= VERSION_SECURITY_INVOKER,
+                                    _maj_etat(q, schema_cfg, plans, "applique"))
+    s.annuler = _script_annuler(plans, schemas_a_creer, q, entete, _maj_etat(q, schema_cfg, plans, "a_faire"))
+    s.fin_transition = _script_fin(plans, q, entete, _maj_etat(q, schema_cfg, plans, "termine"))
     return s
+
+
+def _maj_etat(q: Sql, schema_cfg: str, plans: list[_Plan], etat: str) -> list[str]:
+    """Mise à jour de l'état des relations traitées, dans la transaction du script.
+    Les relations sont désignées par leur nom actuel, pas par leur id : le script reste
+    juste sur une copie de la correspondance."""
+    if not plans:
+        return []
+    cles = ",\n       ".join(f"({q.litteral(p.r.ancien_schema)}, {q.litteral(p.r.ancienne_table)})" for p in plans)
+    return [_commentaire(f"Etat {etat} dans la correspondance"),
+            f"update {q.ident(schema_cfg)}.relation set etat = {q.litteral(etat)}, etat_le = now()\n"
+            f"where (ancien_schema, ancienne_table) in (values {cles});", ""]
 
 
 def _grants(p: _Plan, vue: str) -> list[str]:
@@ -386,9 +412,10 @@ def _commentaires(lignes: list[str]) -> list[str]:
     return [_commentaire(f"  - {l}") for l in lignes]
 
 
-def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, invoker: bool) -> str:
+def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, invoker: bool, maj: list[str]) -> str:
     out = [_commentaire(l) if l else "--" for l in entete.splitlines()]
     out += ["--", "-- Renomme les colonnes, renomme et deplace les relations, cree les vues de transition.",
+            "-- Passe les relations traitees a l'etat applique dans la correspondance.",
             "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>",
             "-- Tout passe en une transaction : une erreur annule tout."]
     if avertissements:
@@ -430,13 +457,14 @@ def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, inv
             out += [f"revoke all on {q.rel(a_s, a_t)} from {b};" for b in p.revoquer]
             out += _grants(p, q.rel(a_s, a_t))
         out.append("")
-    out += ["commit;", ""]
+    out += maj + ["commit;", ""]
     return "\n".join(out)
 
 
-def _script_annuler(plans, schemas, q: Sql, entete) -> str:
+def _script_annuler(plans, schemas, q: Sql, entete, maj: list[str]) -> str:
     out = [_commentaire(l) if l else "--" for l in entete.splitlines()]
     out += ["--", "-- Inverse du script appliquer : supprime les vues de transition, remet les anciens noms.",
+            "-- Remet les relations a l'etat a_faire dans la correspondance.",
             "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>"]
     if schemas:
         out += ["--", "-- Schemas crees par le script appliquer, a supprimer a la main s'ils sont vides :"]
@@ -462,25 +490,28 @@ def _script_annuler(plans, schemas, q: Sql, entete) -> str:
         for ancienne, nouvelle in reversed(p.colonnes):
             out.append(f"alter {mot} {q.rel(a_s, a_t)} rename column {q.ident(nouvelle)} to {q.ident(ancienne)};")
         out.append("")
-    out += ["commit;", ""]
+    out += maj + ["commit;", ""]
     return "\n".join(out)
 
 
-def _script_fin(plans, q: Sql, entete) -> str:
-    vues = [p for p in plans if p.vue is not None]
+def _script_fin(plans, q: Sql, entete, maj: list[str]) -> str:
     out = [_commentaire(l) if l else "--" for l in entete.splitlines()]
     out += ["--", "-- Supprime les vues de transition, quand plus aucun projet ne les utilise.",
+            "-- Passe les relations a l'etat termine dans la correspondance.",
             "-- Verifier avant, pour chaque vue, qu'elle n'apparait plus dans pg_stat_statements :",
             "--   select calls, query from pg_stat_statements where query ilike '%<nom de la vue>%';",
             "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>",
             "", "begin;", ""]
-    for p in vues:
+    # Garde sur toutes les relations, avec ou sans vue : l'état termine ne doit pas être
+    # posé avant le passage du script appliquer.
+    for p in plans:
         out.append(_garde(q, p.r.nouveau_schema, p.r.nouvelle_table))
-        out.append(_garde_vue(q, p.r))
-        out.append(f"drop view if exists {q.rel(p.r.ancien_schema, p.r.ancienne_table)};")
-    if not vues:
+        if p.vue is not None:
+            out.append(_garde_vue(q, p.r))
+            out.append(f"drop view if exists {q.rel(p.r.ancien_schema, p.r.ancienne_table)};")
+    if not any(p.vue is not None for p in plans):
         out.append("-- Aucune vue de transition.")
-    out += ["", "commit;", ""]
+    out += [""] + maj + ["commit;", ""]
     return "\n".join(out)
 
 
@@ -492,12 +523,28 @@ def _requete(nom: str) -> str:
     return (QUERIES_DIR / nom).read_text(encoding="utf-8")
 
 
+def verifier_format(cur, schema_cfg: str) -> None:
+    """Arrête si les tables de correspondance manquent ou n'ont pas la colonne etat (format 2)."""
+    ligne = cur.execute(
+        "select to_regclass(format('%%I.relation', %(s)s::text)) is not null as tables, "
+        "exists (select 1 from pg_attribute where attrelid = to_regclass(format('%%I.relation', %(s)s::text)) "
+        "and attname = 'etat' and not attisdropped) as etat",
+        {"s": schema_cfg}).fetchone()
+    if not ligne["tables"]:
+        raise RuntimeError(f"tables de correspondance absentes : creer le schema {schema_cfg} "
+                           f"avec sql/correspondance.sql (qgis-pgservice-toolkit)")
+    if not ligne["etat"]:
+        raise RuntimeError(f"colonne etat absente de {schema_cfg}.relation : relancer sql/correspondance.sql "
+                           f"(qgis-pgservice-toolkit, format 2), qui l'ajoute sans toucher aux donnees")
+
+
 def charger(conn, schema_cfg: str = "reorga_cfg") -> tuple[list[Renommage], Catalogue]:
     """Lit les tables de correspondance et le catalogue. Lecture seule."""
     from psycopg import sql as pgsql
     from psycopg.rows import dict_row
 
     cur = conn.cursor(row_factory=dict_row)
+    verifier_format(cur, schema_cfg)
     requete = pgsql.SQL(_requete("correspondance.sql")).format(schema=pgsql.Identifier(schema_cfg))
     renommages = [
         Renommage(
@@ -505,6 +552,7 @@ def charger(conn, schema_cfg: str = "reorga_cfg") -> tuple[list[Renommage], Cata
             nouveau_schema=l["nouveau_schema"], nouvelle_table=l["nouvelle_table"], action=l["action"],
             colonnes=[(a, n) for a, n in l["colonnes"]],
             cibles=[(p, s, t) for p, s, t in l["cibles"]],
+            etat=l["etat"],
         )
         for l in cur.execute(requete).fetchall()
     ]
