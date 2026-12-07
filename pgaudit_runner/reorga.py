@@ -24,6 +24,7 @@ QUERIES_DIR = Path(__file__).resolve().parents[1] / "queries" / "reorga"
 PREFIXE_TRANSITION = "Vue de transition vers "
 MOT_ALTER = {"r": "table", "p": "table", "v": "view", "m": "materialized view", "f": "foreign table"}
 _SIMPLE_RE = re.compile(r"^[a-z_][a-z0-9_$]*$")
+VERSION_SECURITY_INVOKER = 150000
 
 
 # --------------------------------------------------------------------------
@@ -41,6 +42,7 @@ class RelationCat:
     droits_colonne: bool = False
     droits: list[tuple[str, str, bool]] = field(default_factory=list)  # bénéficiaire (déjà en SQL), privilège, transmissible
     declencheurs: list[tuple[str, str]] = field(default_factory=list)  # nom, fonction
+    rls: bool = False  # sécurité par ligne activée
 
 
 @dataclass
@@ -48,6 +50,9 @@ class Catalogue:
     relations: dict[tuple[str, str], RelationCat]
     schemas: set[str]
     mots_cles: set[str]
+    version: int  # server_version_num
+    # Bénéficiaires des privilèges par défaut sur les tables et vues, par schéma (None : tous).
+    droits_defaut: dict[str | None, set[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -126,6 +131,20 @@ class _Plan:
     vue: list[tuple[str, str]] | None        # (colonne finale, ancien nom) ; None : pas de vue de transition
     droits: list[tuple[str, str, bool]]
     proprietaire: str | None
+    revoquer: list[str] = field(default_factory=list)  # bénéficiaires des privilèges par défaut à retirer de la vue
+    applique: bool = False  # déjà appliqué : seulement dans annuler et fin_transition
+
+
+def _ordre(r: Renommage, dest: tuple[str, str], cat: Catalogue) -> bool | None:
+    """Renommer avant de déplacer (True) ou l'inverse (False) : le nom intermédiaire doit
+    être libre, dans un sens comme dans l'autre. None : aucun des deux n'est libre."""
+    if r.ancien_schema == dest[0] or r.ancienne_table == dest[1]:
+        return True
+    if (r.ancien_schema, dest[1]) not in cat.relations:
+        return True
+    if (dest[0], r.ancienne_table) not in cat.relations:
+        return False
+    return None
 
 
 def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None = None,
@@ -153,7 +172,6 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
                              f"et relation a renommer elle-meme (enchainement non gere)")
 
     plans: list[_Plan] = []
-    deja: list[str] = []
     ignorees: list[str] = []
     schemas_a_creer: list[str] = []
 
@@ -166,13 +184,28 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
         origine = cat.relations.get(r.origine)
         arrivee = cat.relations.get(dest)
         deplacement = dest != r.origine
+        transition = (origine is not None and origine.type_objet == "v"
+                      and (origine.commentaire or "").startswith(PREFIXE_TRANSITION + nom_lisible(*dest)))
 
-        if deplacement and arrivee is not None and (
-            origine is None
-            or (origine.type_objet == "v"
-                and (origine.commentaire or "").startswith(PREFIXE_TRANSITION + nom_lisible(*dest)))
-        ):
-            deja.append(f"{ou} -> {nom_lisible(*dest)}")
+        # Déjà appliqué (vue de transition à l'origine, ou origine absente) : rien à appliquer,
+        # mais la relation reste dans annuler et fin_transition.
+        if deplacement and arrivee is not None and (origine is None or transition):
+            renommees = [(a, n) for a, n in r.colonnes if n is not None and n != a]
+            manquantes = [n for _, n in renommees if n not in arrivee.colonnes]
+            if origine is None and manquantes:
+                s.erreurs.append(f"{ou} : relation introuvable dans la base ; {nom_lisible(*dest)} existe "
+                                 f"mais sans les colonnes {', '.join(manquantes)}")
+                continue
+            renommer_avant = _ordre(r, dest, cat)
+            if renommer_avant is None:
+                s.erreurs.append(f"{ou} : deja appliquee, mais ni {nom_lisible(r.ancien_schema, dest[1])} ni "
+                                 f"{nom_lisible(dest[0], r.ancienne_table)} ne sont libres pour l'annuler")
+                continue
+            s.avertissements.append(f"{ou} -> {nom_lisible(*dest)} : deja appliquee, reprise seulement "
+                                    f"dans annuler et fin_transition")
+            effectifs = [(a, n) for a, n in renommees if n in arrivee.colonnes and a not in arrivee.colonnes]
+            plans.append(_Plan(r, arrivee.type_objet, effectifs, renommer_avant, [] if transition else None,
+                               [], None, applique=True))
             continue
         if origine is None:
             s.erreurs.append(f"{ou} : relation introuvable dans la base")
@@ -183,7 +216,6 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
 
         # Colonnes
         effectifs: list[tuple[str, str]] = []
-        finales = list(origine.colonnes)
         for ancienne, nouvelle in r.colonnes:
             if nouvelle is None:
                 if ancienne in origine.colonnes:
@@ -199,21 +231,25 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
                 s.erreurs.append(f"{ou} : colonne {ancienne} introuvable")
                 continue
             effectifs.append((ancienne, nouvelle))
-            finales[finales.index(ancienne)] = nouvelle
+        # Une colonne renommée vers le nom d'une autre colonne renommée (a -> b et b -> c,
+        # ou échange) demanderait un nom temporaire : refusé.
+        renommees = {a for a, _ in effectifs}
+        chaines = sorted(n for _, n in effectifs if n in renommees)
+        if chaines:
+            s.erreurs.append(f"{ou} : renommage de colonnes en chaine ou en echange non gere : {', '.join(chaines)}")
+            continue
+        nouveaux = dict(effectifs)
+        finales = [nouveaux.get(c, c) for c in origine.colonnes]
         doublons = sorted({c for c in finales if finales.count(c) > 1})
         if doublons:
             s.erreurs.append(f"{ou} : colonnes en double apres renommage : {', '.join(doublons)}")
             continue
 
-        # Ordre renommage / déplacement : le nom intermédiaire doit être libre.
-        renommer_avant = True
-        if deplacement and r.ancien_schema != dest[0] and r.ancienne_table != dest[1]:
-            if (r.ancien_schema, dest[1]) in cat.relations:
-                if (dest[0], r.ancienne_table) in cat.relations:
-                    s.erreurs.append(f"{ou} : ni {nom_lisible(r.ancien_schema, dest[1])} ni "
-                                     f"{nom_lisible(dest[0], r.ancienne_table)} ne sont libres pour l'etape intermediaire")
-                    continue
-                renommer_avant = False
+        renommer_avant = _ordre(r, dest, cat)
+        if renommer_avant is None:
+            s.erreurs.append(f"{ou} : ni {nom_lisible(r.ancien_schema, dest[1])} ni "
+                             f"{nom_lisible(dest[0], r.ancienne_table)} ne sont libres pour l'etape intermediaire")
+            continue
 
         # Vue de transition pour les relations a repointer seulement : les couches d'une
         # relation a signaler (archivee) ne sont pas repointees, elles doivent casser.
@@ -227,8 +263,16 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
                     f"{ou} : colonnes renommees sur place, sans vue de transition : les couches "
                     f"qui les utilisent sont cassees jusqu'au repointage")
 
-        if vue is not None and origine.droits_colonne:
-            s.avertissements.append(f"{ou} : droits par colonne non reportes sur la vue de transition")
+        revoquer: list[str] = []
+        if vue is not None:
+            if origine.rls and cat.version < VERSION_SECURITY_INVOKER:
+                s.erreurs.append(f"{ou} : securite par ligne activee ; avant PostgreSQL 15, la vue de transition "
+                                 f"la contournerait (pas de security_invoker)")
+                continue
+            if origine.droits_colonne:
+                s.avertissements.append(f"{ou} : droits par colonne non reportes sur la vue de transition")
+            defaut = cat.droits_defaut.get(r.ancien_schema, set()) | cat.droits_defaut.get(None, set())
+            revoquer = sorted(defaut - {origine.proprietaire})
         if effectifs:
             for nom_decl, fonction in origine.declencheurs:
                 s.avertissements.append(
@@ -243,19 +287,20 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
         if dest[0] not in cat.schemas and dest[0] not in schemas_a_creer:
             schemas_a_creer.append(dest[0])
         plans.append(_Plan(r, origine.type_objet, effectifs, renommer_avant, vue, origine.droits,
-                           origine.proprietaire))
+                           origine.proprietaire, revoquer))
 
     if s.erreurs:
         return s
 
-    s.nb_relations = len(plans)
-    s.nb_colonnes = sum(len(p.colonnes) for p in plans)
-    s.nb_vues = sum(1 for p in plans if p.vue is not None)
+    a_appliquer = [p for p in plans if not p.applique]
+    s.nb_relations = len(a_appliquer)
+    s.nb_colonnes = sum(len(p.colonnes) for p in a_appliquer)
+    s.nb_vues = sum(1 for p in a_appliquer if p.vue is not None)
     for schema in schemas_a_creer:
         s.avertissements.append(f"schema {schema} cree : droits a poser avec le script des droits")
 
-    notes = ([f"deja appliquee, ignoree : {d}" for d in deja] + ignorees)
-    s.appliquer = _script_appliquer(plans, schemas_a_creer, q, entete, s.avertissements, notes)
+    s.appliquer = _script_appliquer(a_appliquer, schemas_a_creer, q, entete, s.avertissements, ignorees,
+                                    cat.version >= VERSION_SECURITY_INVOKER)
     s.annuler = _script_annuler(plans, schemas_a_creer, q, entete)
     s.fin_transition = _script_fin(plans, q, entete)
     return s
@@ -285,7 +330,7 @@ def _commentaires(lignes: list[str]) -> list[str]:
     return [f"--   - {l}" for l in lignes]
 
 
-def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes) -> str:
+def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, invoker: bool) -> str:
     out = [f"-- {l}" if l else "--" for l in entete.splitlines()]
     out += ["--", "-- Renomme les colonnes, renomme et deplace les relations, cree les vues de transition.",
             "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>",
@@ -318,12 +363,16 @@ def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes) -> 
         if p.vue is not None:
             cols = ",\n       ".join(
                 q.ident(f) if f == a else f"{q.ident(f)} as {q.ident(a)}" for f, a in p.vue)
-            out.append(f"create view {q.rel(a_s, a_t)} as\nselect {cols}\nfrom {q.rel(n_s, n_t)};")
+            # security_invoker : droits et sécurité par ligne vérifiés pour l'utilisateur, comme sur la table.
+            options = " with (security_invoker = true)" if invoker else ""
+            out.append(f"create view {q.rel(a_s, a_t)}{options} as\nselect {cols}\nfrom {q.rel(n_s, n_t)};")
             texte = (f"{PREFIXE_TRANSITION}{nom_lisible(n_s, n_t)}, a supprimer apres le repointage "
                      f"des projets QGIS.")
             out.append(f"comment on view {q.rel(a_s, a_t)} is {q.litteral(texte)};")
             if p.proprietaire:
                 out.append(f"alter view {q.rel(a_s, a_t)} owner to {p.proprietaire};")
+            # Privilèges par défaut reçus à la création : retirés, seuls ceux de la table sont reportés.
+            out += [f"revoke all on {q.rel(a_s, a_t)} from {b};" for b in p.revoquer]
             out += _grants(p, q.rel(a_s, a_t))
         out.append("")
     out += ["commit;", ""]
@@ -405,11 +454,15 @@ def charger(conn, schema_cfg: str = "cfg_reorga") -> tuple[list[Renommage], Cata
 
     relations = {
         (l["schema_"], l["relation"]): RelationCat(l["schema_"], l["relation"], l["type_objet"],
-                                                   l["commentaire"], l["proprietaire"])
+                                                   l["commentaire"], l["proprietaire"], rls=l["rls"])
         for l in cur.execute(_requete("relations.sql")).fetchall()
     }
     schemas = {l["schema_"] for l in cur.execute(_requete("schemas.sql")).fetchall()}
     mots_cles = {l["mot"] for l in cur.execute(_requete("mots_cles.sql")).fetchall()}
+    version = cur.execute(_requete("version.sql")).fetchone()["version"]
+    droits_defaut: dict[str | None, set[str]] = {}
+    for l in cur.execute(_requete("droits_defaut.sql")).fetchall():
+        droits_defaut.setdefault(l["schema_"], set()).add(l["beneficiaire"])
 
     paires = sorted({r.origine for r in renommages} | {r.destination for r in renommages if r.destination})
     params = {"schemas": [p[0] for p in paires], "relations": [p[1] for p in paires]}
@@ -427,4 +480,4 @@ def charger(conn, schema_cfg: str = "cfg_reorga") -> tuple[list[Renommage], Cata
         if rel is not None:
             rel.declencheurs.append((l["declencheur"], l["fonction"]))
 
-    return renommages, Catalogue(relations, schemas, mots_cles)
+    return renommages, Catalogue(relations, schemas, mots_cles, version, droits_defaut)

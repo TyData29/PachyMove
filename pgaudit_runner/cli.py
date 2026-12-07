@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -320,9 +321,11 @@ def reorga_sql_cmd(host, port, user, service, dbname, schema_cfg, lots, output_d
         raise SystemExit(2)
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Un nom de base peut contenir / ou \ : le fichier reste dans output_dir.
+    base_fichier = re.sub(r"[^\w-]", "_", dbname)
     for nom, contenu in (("appliquer", scripts.appliquer), ("annuler", scripts.annuler),
                          ("fin_transition", scripts.fin_transition)):
-        chemin = output_dir / f"reorga_{dbname}_{ts}_{nom}.sql"
+        chemin = output_dir / f"reorga_{base_fichier}_{ts}_{nom}.sql"
         chemin.write_text(contenu, encoding="utf-8")
         click.echo(f"Écrit : {chemin}")
     click.echo(

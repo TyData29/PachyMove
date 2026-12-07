@@ -39,15 +39,15 @@ La commande lit la correspondance et le catalogue, et n'exécute rien. Elle écr
 
 | Fichier | Contenu |
 |---|---|
-| `reorga_<base>_<horodatage>_appliquer.sql` | Crée les schémas manquants, renomme les colonnes, renomme et déplace les relations. À l'ancien emplacement, crée une vue de transition qui garde les anciens noms de colonnes, le même propriétaire et les mêmes droits : les projets QGIS pas encore repointés continuent de marcher, en lecture comme en saisie. |
+| `reorga_<base>_<horodatage>_appliquer.sql` | Crée les schémas manquants, renomme les colonnes, renomme et déplace les relations. À l'ancien emplacement, crée une vue de transition qui garde les anciens noms de colonnes, le même propriétaire et les mêmes droits (les privilèges par défaut reçus à la création lui sont retirés) : les projets QGIS pas encore repointés continuent de marcher, en lecture comme en saisie. À partir de PostgreSQL 15, la vue est en `security_invoker` : droits et sécurité par ligne sont vérifiés pour l'utilisateur, comme sur la table. |
 | `..._annuler.sql` | L'inverse exact. S'arrête sans rien faire si le script appliquer n'a pas été passé. |
 | `..._fin_transition.sql` | Supprime les vues de transition, une fois les projets repointés. Vérifier avant dans `pg_stat_statements` que plus personne ne les lit. |
 
 Chaque script tient en une transaction : une erreur annule tout.
 
-- **Arrêt sans rien écrire** si la correspondance ne colle pas à la base : relation ou colonne introuvable, nom d'arrivée déjà pris, deux relations vers la même destination, enchaînement (A vers B et B vers C), colonnes en double après renommage.
+- **Arrêt sans rien écrire** si la correspondance ne colle pas à la base : relation ou colonne introuvable, nom d'arrivée déjà pris, deux relations vers la même destination, enchaînement (A vers B et B vers C), colonnes renommées en chaîne ou échangées, colonnes en double après renommage, relation avec sécurité par ligne avant PostgreSQL 15 (la vue de transition la contournerait).
 - **À relire, en tête du script appliquer** : déclencheurs dont la fonction peut citer une colonne renommée, colonnes sans nouveau nom (conservées), colonnes renommées sur place (pas de vue de transition possible), cibles de profil qui n'existent pas encore (vues à créer avant le repointage), schémas créés (droits à poser), droits par colonne non reportés.
-- **Relance** : une relation déjà déplacée est ignorée et listée. `--lot` (répétable) limite le passage à un lot.
+- **Relance** : une relation déjà déplacée n'est pas réappliquée, mais reste dans les scripts annuler et fin_transition. Elle est reconnue à sa vue de transition, ou, sans vue, à une destination qui porte les colonnes attendues. `--lot` (répétable) limite le passage à un lot.
 - Seules les colonnes sans profil sont renommées physiquement. Les relations à signaler sans destination (suppression, archivage à décider) ne génèrent rien. Celles qui ont une destination sont déplacées sans vue de transition.
 
 ---

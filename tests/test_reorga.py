@@ -20,7 +20,7 @@ def catalogue(extra: dict | None = None) -> Catalogue:
         ("ref", "commune"): RelationCat("ref", "commune", "r", colonnes=["id", "NOM", "order"]),
     }
     rels.update(extra or {})
-    return Catalogue(rels, {"reseaux", "test", "ref", "public"}, MOTS_CLES)
+    return Catalogue(rels, {"reseaux", "test", "ref", "public"}, MOTS_CLES, 160000)
 
 
 def renommages() -> list[Renommage]:
@@ -59,7 +59,7 @@ def test_script_appliquer():
     assert "alter table reseaux.aep_canalisation set schema eau;" in a
     assert a.index("rename column gid") < a.index("rename to aep_canalisation") < a.index("set schema eau")
     # vue de transition avec les anciens noms, dans l'ordre de la table
-    assert ('create view reseaux."Canalisation AEP" as\nselect id as gid,\n       diametre_mm as "Diametre",\n'
+    assert ('create view reseaux."Canalisation AEP" with (security_invoker = true) as\nselect id as gid,\n       diametre_mm as "Diametre",\n'
             '       date_pose as "Date pose",\n       commentaire_old,\n       geom as the_geom\n'
             'from eau.aep_canalisation;') in a
     assert "comment on view reseaux.\"Canalisation AEP\" is 'Vue de transition vers eau.aep_canalisation" in a
@@ -163,12 +163,63 @@ def test_deja_applique():
         "reseaux", "Canalisation AEP", "v", commentaire="Vue de transition vers eau.aep_canalisation, a supprimer")
     s = generer(renommages(), cat)
     assert not s.erreurs
-    assert "deja appliquee, ignoree : reseaux.Canalisation AEP -> eau.aep_canalisation" in s.appliquer
+    assert "reseaux.Canalisation AEP -> eau.aep_canalisation : deja appliquee" in s.appliquer
     assert "rename column gid" not in s.appliquer
+    assert "create view reseaux.\"Canalisation AEP\"" not in s.appliquer
+    # mais reprise dans annuler et fin_transition, pour une generation relancee apres coup
+    assert 'drop view if exists reseaux."Canalisation AEP";' in s.annuler
+    assert 'alter table reseaux."Canalisation AEP" rename column id to gid;' in s.annuler
+    assert 'drop view if exists reseaux."Canalisation AEP";' in s.fin_transition
     # colonnes deja renommees sur place : ignorees
     cat.relations[("ref", "commune")].colonnes = ["id", "nom", "ordre"]
     s = generer(renommages(), cat)
     assert "ref.commune rename column" not in s.appliquer
+
+
+def test_origine_absente():
+    # Vue de transition deja supprimee : la destination a les colonnes attendues, c'est applique.
+    cat = catalogue({("eau", "aep_secteur"): RelationCat("eau", "aep_secteur", "v", colonnes=["id", "nom"])})
+    del cat.relations[("reseaux", "Secteur")]
+    s = generer(renommages()[1:2], cat)
+    assert not s.erreurs
+    assert 'alter view reseaux."Secteur" rename column nom to "Nom secteur";' in s.annuler
+    assert "drop view" not in s.annuler
+    # Destination sans les colonnes attendues : la source manque vraiment.
+    cat.relations[("eau", "aep_secteur")].colonnes = ["id", "libelle"]
+    assert "reseaux.Secteur : relation introuvable" in generer(renommages()[1:2], cat).erreurs[0]
+
+
+def test_colonnes_en_chaine():
+    r = renommages()
+    r[3].colonnes = [("id", "NOM"), ("NOM", "nom")]
+    assert any("en chaine ou en echange" in e for e in generer(r, catalogue()).erreurs)
+    r[3].colonnes = [("id", "NOM"), ("NOM", "id")]
+    assert any("en chaine ou en echange" in e for e in generer(r, catalogue()).erreurs)
+
+
+def test_securite_par_ligne():
+    cat = catalogue()
+    cat.relations[("reseaux", "Canalisation AEP")].rls = True
+    assert "with (security_invoker = true)" in generer(renommages(), cat).appliquer
+    cat.version = 140000
+    s = generer(renommages(), cat)
+    assert any("securite par ligne" in e for e in s.erreurs)
+    cat.relations[("reseaux", "Canalisation AEP")].rls = False
+    a = generer(renommages(), cat).appliquer
+    assert 'create view reseaux."Canalisation AEP" as' in a
+
+
+def test_privileges_par_defaut_retires():
+    cat = catalogue()
+    cat.droits_defaut = {"reseaux": {"espion", "lecteurs"}, None: {"PUBLIC", "sig_admin"}, "autre": {"x"}}
+    a = generer(renommages(), cat).appliquer
+    vue = 'reseaux."Canalisation AEP"'
+    assert f"revoke all on {vue} from PUBLIC;" in a
+    assert f"revoke all on {vue} from espion;" in a
+    assert f"revoke all on {vue} from lecteurs;" in a
+    assert f"from x;" not in a and f"revoke all on {vue} from sig_admin;" not in a  # proprietaire garde ses droits
+    # retraits avant les droits de la table
+    assert a.index(f"revoke all on {vue} from lecteurs;") < a.index(f"grant select on {vue} to lecteurs;")
 
 
 def test_signaler_avec_destination_sans_vue():
