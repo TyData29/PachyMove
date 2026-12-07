@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pgaudit_runner.reorga import Catalogue, RelationCat, Renommage, Sql, generer
+from pgaudit_runner.reorga import Catalogue, RelationCat, Renommage, SchemaCat, Sql, generer
 
 MOTS_CLES = {"user", "order", "table"}
 
@@ -338,3 +338,112 @@ def test_etat_incoherent():
         "reseaux", "Canalisation AEP", "v", commentaire="Vue de transition vers eau.aep_canalisation, a supprimer")
     s = generer(renommages(), cat)
     assert any("Canalisation AEP : etat a_faire alors que la base a deja change" in a for a in s.avertissements)
+
+def test_lock_timeout():
+    s = generer(renommages(), catalogue(), lock_timeout="10s")
+    for script in (s.appliquer, s.annuler, s.fin_transition):
+        assert "begin;\nset local lock_timeout = '10s';" in script
+    assert generer(renommages(), catalogue(), lock_timeout="10; drop table x").erreurs
+
+
+def test_description():
+    r = renommages()
+    r[0].description = "Canalisations d'eau potable, saisie du service eau"
+    cat = catalogue()
+    cat.relations[("reseaux", "Canalisation AEP")].commentaire = "ancien commentaire"
+    s = generer(r, cat)
+    assert ("comment on table eau.aep_canalisation is 'Canalisations d''eau potable, saisie du service eau';"
+            in s.appliquer)
+    assert "comment on table reseaux.\"Canalisation AEP\" is 'ancien commentaire';" in s.annuler
+    # sans commentaire d'origine : remis a null
+    cat.relations[("reseaux", "Canalisation AEP")].commentaire = None
+    assert "comment on table reseaux.\"Canalisation AEP\" is null;" in generer(r, cat).annuler
+    # sans description : commentaire inchange
+    assert "comment on table eau.aep_canalisation" not in generer(renommages(), catalogue()).appliquer
+
+
+def test_valeurs_par_defaut_sur_la_vue_de_transition():
+    cat = catalogue()
+    cat.relations[("reseaux", "Canalisation AEP")].colonnes_defaut = {"gid", "Date pose"}
+    a = generer(renommages(), cat).appliquer
+    assert "do $defauts$" in a
+    assert "from (values ('id', 'gid'), ('date_pose', 'Date pose')) as v (col, vue)" in a
+    assert "a.attrelid = 'eau.aep_canalisation'::regclass" in a
+    assert "execute format('alter view %s alter column %I set default %s', 'reseaux.\"Canalisation AEP\"'" in a
+    # pas de bloc sans valeur par defaut
+    assert "$defauts$" not in generer(renommages(), catalogue()).appliquer
+
+
+def test_identite_always_et_colonnes_generees_signalees():
+    cat = catalogue()
+    cat.relations[("reseaux", "Canalisation AEP")].identite_toujours = {"gid"}
+    cat.relations[("reseaux", "Canalisation AEP")].generees = {"longueur"}
+    av = "\n".join(generer(renommages(), cat).avertissements)
+    assert "identite GENERATED ALWAYS (gid)" in av
+    assert "colonnes generees (longueur)" in av
+
+
+def catalogue_droits() -> Catalogue:
+    cat = catalogue()
+    cat.droits_schemas = {
+        "reseaux": SchemaCat(
+            "sig_admin",
+            [("lecteurs", "USAGE", False), ('"Agents SIG"', "USAGE", False)],
+            [("sig_admin", "r", "lecteurs", "SELECT", False),
+             ("sig_admin", "r", '"Agents SIG"', "INSERT", False),
+             ("sig_admin", "r", '"Agents SIG"', "UPDATE", False),
+             ("sig_admin", "S", '"Agents SIG"', "USAGE", False)]),
+    }
+    return cat
+
+
+def test_schema_cree_avec_les_droits_du_schema_d_origine():
+    s = generer(renommages(), catalogue_droits())
+    assert not s.erreurs
+    a = s.appliquer
+    assert "create schema eau authorization sig_admin;" in a
+    assert "grant usage on schema eau to lecteurs;" in a
+    assert 'grant usage on schema eau to "Agents SIG";' in a
+    assert 'alter default privileges for role sig_admin in schema eau grant insert, update on tables to "Agents SIG";' in a
+    assert "alter default privileges for role sig_admin in schema eau grant select on tables to lecteurs;" in a
+    assert 'alter default privileges for role sig_admin in schema eau grant usage on sequences to "Agents SIG";' in a
+    assert a.index("create schema eau") < a.index("set schema eau")
+    assert "schema eau cree avec les droits de reseaux" in "\n".join(s.avertissements)
+    # les relations gardent leurs droits : aucun revoke ni grant sur la table deplacee
+    assert "on eau.aep_canalisation" not in a
+    assert "--   drop schema eau;" in s.annuler
+
+
+def test_schema_cree_depuis_des_schemas_aux_droits_differents():
+    r = renommages()
+    r[2] = Renommage(3, "eau", "test", "essai", "eau", "essai", "repointer")
+    cat = catalogue_droits()
+    cat.droits_schemas["test"] = SchemaCat("sig_admin", [("lecteurs", "USAGE", False)])
+    e = "\n".join(generer(r, cat).erreurs)
+    assert "schema eau a creer : ses relations viennent de reseaux, test, dont les droits different" in e
+    # memes droits : accepte
+    cat.droits_schemas["test"] = cat.droits_schemas["reseaux"]
+    assert not generer(r, cat).erreurs
+    # droits d'un des schemas inconnus : refuse aussi
+    del cat.droits_schemas["test"]
+    assert generer(r, cat).erreurs
+
+
+def test_schema_cree_sans_droits_connus():
+    s = generer(renommages(), catalogue())
+    assert "create schema if not exists eau;" in s.appliquer
+    assert "schema eau cree sans droits" in "\n".join(s.avertissements)
+
+
+def test_droits_sans_usage_du_schema_d_arrivee():
+    cat = catalogue_droits()
+    cat.schemas.add("eau")
+    cat.usage = {"eau": {"lecteurs", "sig_admin"}}
+    av = "\n".join(generer(renommages(), cat).avertissements)
+    assert ('reseaux.Canalisation AEP : "Agents SIG" : droits sur la relation mais pas l\'usage du schema eau, '
+            "plus d'acces apres le deplacement") in av
+    assert "lecteurs : droits" not in av
+    # schema cree : verifie avec l'usage du schema d'origine, dont il recoit les droits
+    cat = catalogue_droits()
+    cat.usage = {"reseaux": {"lecteurs", '"Agents SIG"', "sig_admin"}}
+    assert "pas l'usage" not in "\n".join(generer(renommages(), cat).avertissements)

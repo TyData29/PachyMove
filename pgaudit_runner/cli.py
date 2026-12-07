@@ -286,18 +286,22 @@ def dashboard_cmd(input_dir: Path, output_file: Optional[Path], max_rows: int) -
 @click.option("--schema", "schema_cfg", default="reorga_cfg", show_default=True,
               help="Schéma des tables de correspondance")
 @click.option("--lot", "lots", multiple=True, help="Limiter aux relations de ce lot (répétable)")
+@click.option("--lock-timeout", default="5s", show_default=True,
+              help="Attente maximale d'un verrou avant l'arrêt du script (ms, s ou min)")
 @click.option(
     "--output-dir", "output_dir", default="output", show_default=True,
     type=click.Path(file_okay=False, path_type=Path),
     help="Dossier des scripts générés",
 )
-def reorga_sql_cmd(host, port, user, service, dbname, schema_cfg, lots, output_dir: Path) -> None:
+def reorga_sql_cmd(host, port, user, service, dbname, schema_cfg, lots, lock_timeout, output_dir: Path) -> None:
     """Génère les scripts SQL d'une réorganisation depuis les tables de correspondance.
 
     Lit la correspondance et le catalogue, sans rien modifier. Écrit trois
-    fichiers : appliquer (renommages, déplacements, vues de transition aux
+    fichiers : appliquer (schémas créés avec les droits de leur schéma
+    d'origine, renommages, déplacements, commentaires, vues de transition aux
     anciens noms), annuler (l'inverse) et fin_transition (suppression des vues
-    de transition). Les scripts sont à relire puis à passer avec psql.
+    de transition). Les relations gardent leurs droits. Les scripts sont à
+    relire puis à passer avec psql.
     """
     try:
         password = resolve_password(host, port, user, dbname, service=service)
@@ -312,7 +316,8 @@ def reorga_sql_cmd(host, port, user, service, dbname, schema_cfg, lots, output_d
         f"par pgaudit-runner reorga-sql\n"
         f"Correspondance : schema {schema_cfg}, lot(s) : {', '.join(lots) if lots else 'tous'}"
     )
-    scripts = reorga.generer(renommages, catalogue, list(lots) or None, entete, schema_cfg)
+    scripts = reorga.generer(renommages, catalogue, list(lots) or None, entete, schema_cfg,
+                             lock_timeout=lock_timeout)
 
     if scripts.erreurs:
         click.echo("Correspondance incohérente avec la base, aucun script écrit :", err=True)

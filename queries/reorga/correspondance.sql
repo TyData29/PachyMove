@@ -10,6 +10,7 @@ SELECT r.id,
        r.nouvelle_table,
        r.action,
        r.etat,
+       r.description,
        coalesce((
            SELECT json_agg(json_build_array(co.ancienne_colonne, co.nouvelle_colonne) ORDER BY co.id)
            FROM {schema}.colonne co

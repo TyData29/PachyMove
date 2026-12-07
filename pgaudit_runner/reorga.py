@@ -4,9 +4,11 @@ Lit les tables de correspondance (schéma reorga_cfg par défaut, format décrit
 qgis-pgservice-toolkit, docs/format-correspondance.md) et le catalogue de la base,
 puis écrit trois scripts, sans rien exécuter :
 
-- appliquer : renomme les colonnes, renomme et déplace les relations, crée à
-  l'ancien emplacement une vue de transition qui garde les anciens noms et les
-  mêmes droits, pour que les projets QGIS non repointés continuent de marcher ;
+- appliquer : crée les schémas manquants avec les droits de leur schéma d'origine,
+  renomme les colonnes, renomme et déplace les relations (qui gardent leurs droits),
+  leur donne leur description, crée à l'ancien emplacement une vue de transition qui
+  garde les anciens noms, les mêmes droits et les valeurs par défaut, pour que les
+  projets QGIS non repointés continuent de marcher ;
 - annuler : l'inverse exact ;
 - fin_transition : supprime les vues de transition, une fois les projets repointés.
 
@@ -27,6 +29,7 @@ QUERIES_DIR = Path(__file__).resolve().parents[1] / "queries" / "reorga"
 PREFIXE_TRANSITION = "Vue de transition vers "
 MOT_ALTER = {"r": "table", "p": "table", "v": "view", "m": "materialized view", "f": "foreign table"}
 _SIMPLE_RE = re.compile(r"^[a-z_][a-z0-9_$]*$")
+_DUREE_RE = re.compile(r"^\d+(ms|s|min)$")
 VERSION_SECURITY_INVOKER = 150000
 
 
@@ -46,6 +49,24 @@ class RelationCat:
     droits: list[tuple[str, str, bool]] = field(default_factory=list)  # bénéficiaire (déjà en SQL), privilège, transmissible
     declencheurs: list[tuple[str, str]] = field(default_factory=list)  # nom, fonction
     rls: bool = False  # sécurité par ligne activée
+    # Colonnes avec valeur par défaut (à reporter sur la vue de transition), identité
+    # GENERATED ALWAYS et colonnes générées (saisie par la vue à vérifier).
+    colonnes_defaut: set[str] = field(default_factory=set)
+    identite_toujours: set[str] = field(default_factory=set)
+    generees: set[str] = field(default_factory=set)
+
+
+@dataclass
+class SchemaCat:
+    """Droits propres à un schéma : ils ne suivent pas une relation qui en sort."""
+    proprietaire: str  # déjà écrit comme un identifiant SQL
+    droits: list[tuple[str, str, bool]] = field(default_factory=list)  # bénéficiaire, privilège, transmissible
+    # Privilèges par défaut (ALTER DEFAULT PRIVILEGES ... IN SCHEMA) :
+    # rôle, type d'objet (r, S, f, T), bénéficiaire, privilège, transmissible
+    defauts: list[tuple[str, str, str, str, bool]] = field(default_factory=list)
+
+    def signature(self) -> tuple:
+        return (self.proprietaire, frozenset(self.droits), frozenset(self.defauts))
 
 
 @dataclass
@@ -56,6 +77,10 @@ class Catalogue:
     version: int  # server_version_num
     # Bénéficiaires des privilèges par défaut sur les tables et vues, par schéma (None : tous).
     droits_defaut: dict[str | None, set[str]] = field(default_factory=dict)
+    # Droits des schémas d'origine, recopiés sur les schémas créés par le script.
+    droits_schemas: dict[str, SchemaCat] = field(default_factory=dict)
+    # Rôles qui ont l'usage de chaque schéma concerné, héritage compris (schéma absent : non vérifié).
+    usage: dict[str, set[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -70,6 +95,7 @@ class Renommage:
     colonnes: list[tuple[str, str | None]] = field(default_factory=list)
     cibles: list[tuple[str | None, str, str]] = field(default_factory=list)  # profil, schéma, table
     etat: str = "a_faire"  # a_faire, applique, termine
+    description: str | None = None  # commentaire de la relation à son nouvel emplacement
 
     @property
     def origine(self) -> tuple[str, str]:
@@ -152,6 +178,8 @@ class _Plan:
     proprietaire: str | None
     revoquer: list[str] = field(default_factory=list)  # bénéficiaires des privilèges par défaut à retirer de la vue
     applique: bool = False  # déjà appliqué : seulement dans annuler et fin_transition
+    commentaire_avant: str | None = None
+    defauts: list[tuple[str, str]] = field(default_factory=list)  # colonnes de la vue avec défaut : (finale, ancienne)
 
 
 def _ordre(r: Renommage, dest: tuple[str, str], occupes: set[tuple[str, str]]) -> bool | None:
@@ -168,10 +196,18 @@ def _ordre(r: Renommage, dest: tuple[str, str], occupes: set[tuple[str, str]]) -
 
 
 def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None = None,
-            entete: str = "", schema_cfg: str = "reorga_cfg") -> Scripts:
+            entete: str = "", schema_cfg: str = "reorga_cfg", lock_timeout: str = "5s") -> Scripts:
     """Les relations à l'état termine ne sont pas reprises dans les scripts, mais restent
-    dans les contrôles (noms d'arrivée, enchaînements)."""
+    dans les contrôles (noms d'arrivée, enchaînements).
+
+    Droits : une relation garde les siens (ils la suivent, séquences comprises). Un schéma
+    créé par le script reçoit ceux de son schéma d'origine : propriétaire, usage,
+    privilèges par défaut. lock_timeout : attente maximale d'un verrou (une table en
+    cours de saisie) avant l'arrêt du script."""
     s = Scripts()
+    if not _DUREE_RE.match(lock_timeout):
+        s.erreurs.append(f"lock_timeout {lock_timeout!r} : attendu un nombre suivi de ms, s ou min")
+        return s
     q = Sql(cat.mots_cles)
     dans_lots = [r for r in renommages if not lots or r.lot in lots]
     if lots and not dans_lots:
@@ -316,6 +352,16 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
                 s.avertissements.append(f"{ou} : droits par colonne non reportes sur la vue de transition")
             defaut = cat.droits_defaut.get(r.ancien_schema, set()) | cat.droits_defaut.get(None, set())
             revoquer = sorted(defaut - {origine.proprietaire})
+            if origine.identite_toujours:
+                s.avertissements.append(
+                    f"{ou} : identite GENERATED ALWAYS ({', '.join(sorted(origine.identite_toujours))}) : "
+                    f"pas de valeur par defaut possible sur la vue de transition, saisie a tester ou "
+                    f"projets de saisie a repointer d'abord")
+            if origine.generees:
+                s.avertissements.append(
+                    f"{ou} : colonnes generees ({', '.join(sorted(origine.generees))}) : "
+                    f"saisie par la vue de transition a tester")
+
         if effectifs:
             for nom_decl, fonction in origine.declencheurs:
                 s.avertissements.append(
@@ -332,8 +378,10 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
                                     f"(correspondance copiee depuis une autre base ?)")
         if dest[0] not in cat.schemas and dest[0] not in schemas_a_creer:
             schemas_a_creer.append(dest[0])
+        defauts = [(f, a) for f, a in vue if a in origine.colonnes_defaut] if vue else []
         plans.append(_Plan(r, origine.type_objet, effectifs, renommer_avant, vue, origine.droits,
-                           origine.proprietaire, revoquer))
+                           origine.proprietaire, revoquer,
+                           commentaire_avant=origine.commentaire, defauts=defauts))
         if deplacement:
             occupes.add(dest)
             if vue is None:
@@ -346,15 +394,72 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
     s.nb_relations = len(a_appliquer)
     s.nb_colonnes = sum(len(p.colonnes) for p in a_appliquer)
     s.nb_vues = sum(1 for p in a_appliquer if p.vue is not None)
-    for schema in schemas_a_creer:
-        s.avertissements.append(f"schema {schema} cree : droits a poser avec le script des droits")
 
-    s.appliquer = _script_appliquer(a_appliquer, schemas_a_creer, q, entete, s.avertissements, ignorees,
+    # Schémas créés : droits recopiés depuis le schéma d'origine de leurs relations.
+    modeles: dict[str, str | None] = {}
+    creations: list[str] = []
+    for schema in schemas_a_creer:
+        sources = sorted({p.r.ancien_schema for p in a_appliquer if p.r.nouveau_schema == schema})
+        connus = [src for src in sources if src in cat.droits_schemas]
+        if not connus:
+            modeles[schema] = None
+            s.avertissements.append(f"schema {schema} cree sans droits (droits de {', '.join(sources)} "
+                                    f"inconnus) : droits a poser a la main")
+            creations.append(f"create schema if not exists {q.ident(schema)};")
+            continue
+        if len(connus) < len(sources) or len({cat.droits_schemas[src].signature() for src in connus}) > 1:
+            s.erreurs.append(f"schema {schema} a creer : ses relations viennent de {', '.join(sources)}, "
+                             f"dont les droits different : le creer avant avec les droits voulus")
+            continue
+        modeles[schema] = connus[0]
+        s.avertissements.append(f"schema {schema} cree avec les droits de {connus[0]} "
+                                f"(proprietaire, usage, privileges par defaut)")
+        creations += _creer_schema(q, schema, cat.droits_schemas[connus[0]])
+    if s.erreurs:
+        return s
+
+    # Accès : les droits suivent la relation, mais sans l'usage du schéma d'arrivée ils ne servent plus.
+    for p in a_appliquer:
+        schema_d = p.r.nouveau_schema
+        if schema_d == p.r.ancien_schema:
+            continue
+        reference = modeles.get(schema_d, schema_d)
+        roles = cat.usage.get(reference) if reference is not None else None
+        if roles is None:
+            continue
+        sans = sorted({b for b, _, _ in p.droits if b not in (p.proprietaire, "PUBLIC") and b not in roles})
+        if sans:
+            s.avertissements.append(
+                f"{nom_lisible(*p.r.origine)} : {', '.join(sans)} : droits sur la relation mais pas l'usage "
+                f"du schema {schema_d}, plus d'acces apres le deplacement")
+
+    verrou = [f"set local lock_timeout = {q.litteral(lock_timeout)};", ""]
+    s.appliquer = _script_appliquer(a_appliquer, creations, q, entete, s.avertissements, ignorees,
                                     cat.version >= VERSION_SECURITY_INVOKER,
-                                    _maj_etat(q, schema_cfg, plans, "applique"))
-    s.annuler = _script_annuler(plans, schemas_a_creer, q, entete, _maj_etat(q, schema_cfg, plans, "a_faire"))
-    s.fin_transition = _script_fin(plans, q, entete, _maj_etat(q, schema_cfg, plans, "termine"))
+                                    _maj_etat(q, schema_cfg, plans, "applique"), verrou)
+    s.annuler = _script_annuler(plans, schemas_a_creer, q, entete, _maj_etat(q, schema_cfg, plans, "a_faire"),
+                                verrou)
+    s.fin_transition = _script_fin(plans, q, entete, _maj_etat(q, schema_cfg, plans, "termine"), verrou)
     return s
+
+
+OBJETS_DEFAUT = {"r": "tables", "S": "sequences", "f": "functions", "T": "types"}
+
+
+def _creer_schema(q: Sql, schema: str, modele: SchemaCat) -> list[str]:
+    """Création d'un schéma avec le propriétaire, les droits et les privilèges par défaut
+    de son schéma d'origine."""
+    nom = q.ident(schema)
+    out = [f"create schema {nom} authorization {modele.proprietaire};"]
+    out += _grant_lignes(modele.droits, nom, modele.proprietaire, "schema ")
+    par_groupe: dict[tuple[str, str, str, bool], list[str]] = {}
+    for role, type_objet, beneficiaire, privilege, transmissible in modele.defauts:
+        par_groupe.setdefault((role, type_objet, beneficiaire, transmissible), []).append(privilege.lower())
+    for (role, type_objet, beneficiaire, transmissible), privileges in sorted(par_groupe.items()):
+        option = " with grant option" if transmissible else ""
+        out.append(f"alter default privileges for role {role} in schema {nom} grant {', '.join(sorted(privileges))} "
+                   f"on {OBJETS_DEFAUT[type_objet]} to {beneficiaire}{option};")
+    return out
 
 
 def _maj_etat(q: Sql, schema_cfg: str, plans: list[_Plan], etat: str) -> list[str]:
@@ -369,18 +474,54 @@ def _maj_etat(q: Sql, schema_cfg: str, plans: list[_Plan], etat: str) -> list[st
             f"where (ancien_schema, ancienne_table) in (values {cles});", ""]
 
 
-def _grants(p: _Plan, vue: str) -> list[str]:
-    """Droits de la relation reportés sur la vue, groupés par rôle. Ceux du propriétaire
-    sont implicites."""
+def _grant_lignes(droits: list[tuple[str, str, bool]], objet: str, proprietaire: str | None,
+                  mot: str = "") -> list[str]:
+    """grant groupés par rôle. Ceux du propriétaire sont implicites. mot : 'sequence '
+    pour une séquence."""
     par_role: dict[tuple[str, bool], list[str]] = {}
-    for beneficiaire, privilege, transmissible in p.droits:
-        if beneficiaire != p.proprietaire:
+    for beneficiaire, privilege, transmissible in droits:
+        if beneficiaire != proprietaire:
             par_role.setdefault((beneficiaire, transmissible), []).append(privilege.lower())
     lignes = []
     for (beneficiaire, transmissible), privileges in par_role.items():
         option = " with grant option" if transmissible else ""
-        lignes.append(f"grant {', '.join(sorted(privileges))} on {vue} to {beneficiaire}{option};")
+        lignes.append(f"grant {', '.join(sorted(privileges))} on {mot}{objet} to {beneficiaire}{option};")
     return lignes
+
+
+def _grants(p: _Plan, vue: str) -> list[str]:
+    """Droits de la relation reportés sur la vue de transition."""
+    return _grant_lignes(p.droits, vue, p.proprietaire)
+
+
+def _dollar(corps: str, tag: str) -> str:
+    """Délimiteur $tag$ absent du corps (un nom pourrait le contenir)."""
+    tag = f"${tag}$"
+    while tag in corps:
+        tag = tag[:-1] + "_$"
+    return tag
+
+
+def _bloc_defauts(q: Sql, p: _Plan, vue: str, table: str) -> str:
+    """Reporte sur la vue de transition les valeurs par défaut de la table (nextval d'un
+    serial ou d'une identité BY DEFAULT...), pour que QGIS les voie en saisie. Les
+    expressions sont lues à l'exécution : la séquence a suivi la table dans son schéma."""
+    valeurs = ", ".join(f"({q.litteral(f)}, {q.litteral(a)})" for f, a in p.defauts)
+    corps = ("declare d record;\n"
+             "begin\n"
+             "  for d in\n"
+             "    select v.vue, coalesce(pg_get_expr(ad.adbin, ad.adrelid),\n"
+             "             format('nextval(%L::regclass)', pg_get_serial_sequence(a.attrelid::regclass::text, a.attname)))"
+             " as expr\n"
+             f"    from (values {valeurs}) as v (col, vue)\n"
+             f"    join pg_attribute a on a.attrelid = {q.litteral(table)}::regclass and a.attname = v.col\n"
+             "    left join pg_attrdef ad on ad.adrelid = a.attrelid and ad.adnum = a.attnum\n"
+             "  loop\n"
+             f"    execute format('alter view %s alter column %I set default %s', {q.litteral(vue)}, d.vue, d.expr);\n"
+             "  end loop;\n"
+             "end\n")
+    tag = _dollar(corps, "defauts")
+    return f"do {tag}\n{corps}{tag};"
 
 
 def _garde(q: Sql, schema: str, nom: str) -> str:
@@ -402,9 +543,7 @@ def _garde_vue(q: Sql, r: Renommage) -> str:
              f"    raise exception '%', {q.litteral(message)};\n"
              f"  end if;\n"
              f"end\n")
-    tag = "$garde$"
-    while tag in corps:  # un nom qui contiendrait le délimiteur
-        tag = tag[:-1] + "_$"
+    tag = _dollar(corps, "garde")
     return f"do {tag}\n{corps}{tag};"
 
 
@@ -412,21 +551,24 @@ def _commentaires(lignes: list[str]) -> list[str]:
     return [_commentaire(f"  - {l}") for l in lignes]
 
 
-def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, invoker: bool, maj: list[str]) -> str:
+_ENTETE_VERROU = ["-- Une table en cours d'utilisation (saisie ouverte dans QGIS) arrete le script au bout",
+                  "-- du lock_timeout, sans rien changer : relancer a un moment sans saisie."]
+
+
+def _script_appliquer(plans, creations: list[str], q: Sql, entete, avertissements, notes, invoker: bool,
+                      maj: list[str], verrou: list[str]) -> str:
     out = [_commentaire(l) if l else "--" for l in entete.splitlines()]
     out += ["--", "-- Renomme les colonnes, renomme et deplace les relations, cree les vues de transition.",
             "-- Passe les relations traitees a l'etat applique dans la correspondance.",
             "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>",
-            "-- Tout passe en une transaction : une erreur annule tout."]
+            "-- Tout passe en une transaction : une erreur annule tout."] + _ENTETE_VERROU
     if avertissements:
         out += ["--", "-- A relire avant de lancer :"] + _commentaires(avertissements)
     if notes:
         out += ["--", "-- Non traite :"] + _commentaires(notes)
-    out += ["", "begin;", ""]
-    for schema in schemas:
-        out.append(f"create schema if not exists {q.ident(schema)};")
-    if schemas:
-        out.append("")
+    out += ["", "begin;"] + verrou
+    if creations:
+        out += creations + [""]
 
     for p in plans:
         r = p.r
@@ -443,6 +585,8 @@ def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, inv
         else:
             out.append(f"alter {mot} {q.rel(a_s, a_t)} set schema {q.ident(n_s)};")
             out.append(f"alter {mot} {q.rel(n_s, a_t)} rename to {q.ident(n_t)};")
+        if r.description:
+            out.append(f"comment on {mot} {q.rel(n_s, n_t)} is {q.litteral(r.description)};")
         if p.vue is not None:
             cols = ",\n       ".join(
                 q.ident(f) if f == a else f"{q.ident(f)} as {q.ident(a)}" for f, a in p.vue)
@@ -456,20 +600,28 @@ def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, inv
             # Privilèges par défaut reçus à la création : retirés, seuls ceux de la table sont reportés.
             out += [f"revoke all on {q.rel(a_s, a_t)} from {b};" for b in p.revoquer]
             out += _grants(p, q.rel(a_s, a_t))
+            if p.defauts:
+                out.append(_bloc_defauts(q, p, q.rel(a_s, a_t), q.rel(n_s, n_t)))
         out.append("")
     out += maj + ["commit;", ""]
     return "\n".join(out)
 
 
-def _script_annuler(plans, schemas, q: Sql, entete, maj: list[str]) -> str:
+def _script_annuler(plans, schemas, q: Sql, entete, maj: list[str], verrou: list[str]) -> str:
     out = [_commentaire(l) if l else "--" for l in entete.splitlines()]
-    out += ["--", "-- Inverse du script appliquer : supprime les vues de transition, remet les anciens noms.",
+    out += ["--", "-- Inverse du script appliquer : supprime les vues de transition, remet les anciens noms",
+            "-- et les anciens commentaires.",
             "-- Remet les relations a l'etat a_faire dans la correspondance.",
-            "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>"]
+            "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>"] + _ENTETE_VERROU
     if schemas:
         out += ["--", "-- Schemas crees par le script appliquer, a supprimer a la main s'ils sont vides :"]
         out += [_commentaire(f"  drop schema {q.ident(s)};") for s in schemas]
-    out += ["", "begin;", ""]
+    deja = [nom_lisible(*p.r.origine) for p in plans if p.applique]
+    if deja:
+        out += ["--", "-- Deja appliquees quand ce script a ete genere : noms remis, mais pas les commentaires",
+                "-- d'origine (inconnus a la generation). Pour eux, preferer le script annuler genere avant",
+                "-- le passage du script appliquer :"] + _commentaires(deja)
+    out += ["", "begin;"] + verrou
     for p in reversed(plans):
         r = p.r
         mot = MOT_ALTER[p.type_objet]
@@ -489,19 +641,22 @@ def _script_annuler(plans, schemas, q: Sql, entete, maj: list[str]) -> str:
             out.append(f"alter {mot} {q.rel(n_s, a_t)} set schema {q.ident(a_s)};")
         for ancienne, nouvelle in reversed(p.colonnes):
             out.append(f"alter {mot} {q.rel(a_s, a_t)} rename column {q.ident(nouvelle)} to {q.ident(ancienne)};")
+        if not p.applique and r.description:
+            ancien = q.litteral(p.commentaire_avant) if p.commentaire_avant is not None else "null"
+            out.append(f"comment on {mot} {q.rel(a_s, a_t)} is {ancien};")
         out.append("")
     out += maj + ["commit;", ""]
     return "\n".join(out)
 
 
-def _script_fin(plans, q: Sql, entete, maj: list[str]) -> str:
+def _script_fin(plans, q: Sql, entete, maj: list[str], verrou: list[str]) -> str:
     out = [_commentaire(l) if l else "--" for l in entete.splitlines()]
     out += ["--", "-- Supprime les vues de transition, quand plus aucun projet ne les utilise.",
             "-- Passe les relations a l'etat termine dans la correspondance.",
             "-- Verifier avant, pour chaque vue, qu'elle n'apparait plus dans pg_stat_statements :",
             "--   select calls, query from pg_stat_statements where query ilike '%<nom de la vue>%';",
-            "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>",
-            "", "begin;", ""]
+            "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>"] + _ENTETE_VERROU
+    out += ["", "begin;"] + verrou
     # Garde sur toutes les relations, avec ou sans vue : l'état termine ne doit pas être
     # posé avant le passage du script appliquer.
     for p in plans:
@@ -523,19 +678,24 @@ def _requete(nom: str) -> str:
     return (QUERIES_DIR / nom).read_text(encoding="utf-8")
 
 
+COLONNES_FORMAT = ("etat", "description")  # format 3 de la correspondance
+
+
 def verifier_format(cur, schema_cfg: str) -> None:
-    """Arrête si les tables de correspondance manquent ou n'ont pas la colonne etat (format 2)."""
+    """Arrête si les tables de correspondance manquent ou n'ont pas les colonnes du format 3."""
     ligne = cur.execute(
         "select to_regclass(format('%%I.relation', %(s)s::text)) is not null as tables, "
-        "exists (select 1 from pg_attribute where attrelid = to_regclass(format('%%I.relation', %(s)s::text)) "
-        "and attname = 'etat' and not attisdropped) as etat",
-        {"s": schema_cfg}).fetchone()
+        "array(select c from unnest(%(c)s::text[]) as c where not exists ("
+        "select 1 from pg_attribute where attrelid = to_regclass(format('%%I.relation', %(s)s::text)) "
+        "and attname = c and not attisdropped)) as manquantes",
+        {"s": schema_cfg, "c": list(COLONNES_FORMAT)}).fetchone()
     if not ligne["tables"]:
         raise RuntimeError(f"tables de correspondance absentes : creer le schema {schema_cfg} "
                            f"avec sql/correspondance.sql (qgis-pgservice-toolkit)")
-    if not ligne["etat"]:
-        raise RuntimeError(f"colonne etat absente de {schema_cfg}.relation : relancer sql/correspondance.sql "
-                           f"(qgis-pgservice-toolkit, format 2), qui l'ajoute sans toucher aux donnees")
+    if ligne["manquantes"]:
+        raise RuntimeError(f"colonne(s) {', '.join(ligne['manquantes'])} absente(s) de {schema_cfg}.relation : "
+                           f"relancer sql/correspondance.sql (qgis-pgservice-toolkit, format 3), qui les ajoute "
+                           f"sans toucher aux donnees")
 
 
 def charger(conn, schema_cfg: str = "reorga_cfg") -> tuple[list[Renommage], Catalogue]:
@@ -552,7 +712,7 @@ def charger(conn, schema_cfg: str = "reorga_cfg") -> tuple[list[Renommage], Cata
             nouveau_schema=l["nouveau_schema"], nouvelle_table=l["nouvelle_table"], action=l["action"],
             colonnes=[(a, n) for a, n in l["colonnes"]],
             cibles=[(p, s, t) for p, s, t in l["cibles"]],
-            etat=l["etat"],
+            etat=l["etat"], description=l["description"] or None,
         )
         for l in cur.execute(requete).fetchall()
     ]
@@ -576,6 +736,12 @@ def charger(conn, schema_cfg: str = "reorga_cfg") -> tuple[list[Renommage], Cata
         if rel is not None:
             rel.colonnes.append(l["colonne"])
             rel.droits_colonne = rel.droits_colonne or l["droits_colonne"]
+            if l["defaut"]:
+                rel.colonnes_defaut.add(l["colonne"])
+            if l["identite"] == "a":
+                rel.identite_toujours.add(l["colonne"])
+            if l["generee"]:
+                rel.generees.add(l["colonne"])
     for l in cur.execute(_requete("droits.sql"), params).fetchall():
         rel = relations.get((l["schema_"], l["relation"]))
         if rel is not None:
@@ -585,4 +751,20 @@ def charger(conn, schema_cfg: str = "reorga_cfg") -> tuple[list[Renommage], Cata
         if rel is not None:
             rel.declencheurs.append((l["declencheur"], l["fonction"]))
 
-    return renommages, Catalogue(relations, schemas, mots_cles, version, droits_defaut)
+    concernes = sorted({p[0] for p in paires})
+    droits_schemas: dict[str, SchemaCat] = {}
+    for l in cur.execute(_requete("schemas_droits.sql"), {"schemas": concernes}).fetchall():
+        sc = droits_schemas.setdefault(l["schema_"], SchemaCat(l["proprietaire"]))
+        if l["beneficiaire"] is not None:
+            sc.droits.append((l["beneficiaire"], l["privilege"], l["transmissible"]))
+    for l in cur.execute(_requete("schemas_defauts.sql"), {"schemas": concernes}).fetchall():
+        sc = droits_schemas.get(l["schema_"])
+        if sc is not None:
+            sc.defauts.append((l["role"], l["type_objet"], l["beneficiaire"], l["privilege"], l["transmissible"]))
+    usage: dict[str, set[str]] = {}
+    for l in cur.execute(_requete("schemas_usage.sql"), {"schemas": concernes}).fetchall():
+        roles = usage.setdefault(l["schema_"], set())
+        if l["role"] is not None:
+            roles.add(l["role"])
+
+    return renommages, Catalogue(relations, schemas, mots_cles, version, droits_defaut, droits_schemas, usage)
