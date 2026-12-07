@@ -8,7 +8,7 @@ from typing import Optional
 
 # Préfixe par défaut de PostgreSQL : '%m [%p] ' — %m = timestamp avec
 # millisecondes + fuseau, %p = PID. Le groupe optionnel avant [%p] couvre en
-# plus un préfixe '%m %a %u %d [%p] ' (observé en pratique sur CCPI) :
+# plus un préfixe '%m %a %u %d [%p] ' (courant sur les serveurs Linux) :
 # application_name/utilisateur/base de données, chacun soit une valeur réelle
 # soit le littéral PostgreSQL "[inconnu]"/"[unknown]" tant qu'ils ne sont pas
 # encore connus — jamais vide pour une connexion client, donc toujours 0 ou 3
@@ -85,8 +85,8 @@ def analyze_directory(
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
-            # Logs PostgreSQL sous Windows (mission CCPCAM) : encodage cp1252,
-            # pas UTF-8 — décodés en UTF-8 ils ne produisent que des '�'
+            # Logs PostgreSQL sous Windows : encodage cp1252, pas UTF-8.
+            # Décodés en UTF-8, ils ne produisent que des '�'
             # et aucune ligne ne matche plus jamais. errors="replace" en
             # dernier recours plutôt qu'un plantage sur un octet imprévu.
             text = raw.decode("cp1252", errors="replace")

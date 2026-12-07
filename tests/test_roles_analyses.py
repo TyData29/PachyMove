@@ -30,7 +30,7 @@ def _make_droits_dir(tmp_path: Path) -> Path:
         [["grp_vide", "grp_racine", 1]],
     )
     _write_csv(
-        droits_dir / "relation_privileges__CCPI.csv",
+        droits_dir / "relation_privileges__BASE_A.csv",
         ["schema", "objet", "type_objet", "role", "privilege", "source", "accorde_par"],
         [
             ["public", "table1", "r", "alice", "SELECT", "direct", "postgres"],
@@ -39,17 +39,17 @@ def _make_droits_dir(tmp_path: Path) -> Path:
         ],
     )
     _write_csv(
-        droits_dir / "schema_privileges__CCPI.csv",
+        droits_dir / "schema_privileges__BASE_A.csv",
         ["schema", "role", "privilege", "source", "accorde_par"],
         [["public", "carol", "USAGE", "direct", "postgres"]],
     )
     _write_csv(
-        droits_dir / "function_privileges__CCPI.csv",
+        droits_dir / "function_privileges__BASE_A.csv",
         ["schema", "objet", "role", "privilege", "source", "accorde_par"],
         [],
     )
     _write_csv(
-        droits_dir / "rls_policies_presence__CCPI.csv",
+        droits_dir / "rls_policies_presence__BASE_A.csv",
         ["schema", "objet", "rls_active", "rls_forcee", "nb_politiques", "politiques"],
         [],
     )
@@ -114,8 +114,8 @@ def test_find_csv_raises_when_no_match(tmp_path: Path):
 
 
 def test_find_csv_raises_when_ambiguous(tmp_path: Path):
-    (tmp_path / "relation_privileges__CCPI.csv").touch()
-    (tmp_path / "relation_privileges__CCPCAM.csv").touch()
+    (tmp_path / "relation_privileges__BASE_A.csv").touch()
+    (tmp_path / "relation_privileges__BASE_B.csv").touch()
 
     with pytest.raises(FileNotFoundError, match="Plusieurs CSV"):
         _find_csv(tmp_path, "relation_privileges")

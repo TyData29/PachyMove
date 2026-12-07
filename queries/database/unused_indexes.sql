@@ -10,9 +10,9 @@
 -- n_live_tup est une estimation entretenue par le collecteur de stats,
 -- mise à jour par ANALYZE/autovacuum — sur une petite table peu modifiée,
 -- le seuil d'auto-analyze n'est jamais franchi et le compteur reste à 0
--- même quand la table contient réellement des lignes (constaté en pratique
--- sur CCPCAM, ex. assainissement.qgis_projects : n_live_tup=0, 5 lignes
--- réelles). La taille physique ne dépend pas du collecteur de stats.
+-- même quand la table contient réellement des lignes (par exemple une table
+-- qgis_projects : n_live_tup=0 pour 5 lignes réelles). La taille physique ne
+-- dépend pas du collecteur de stats.
 -- Fenêtre d'observation pour idx_scan/seq_scan : ces compteurs sont remis à
 -- zéro à pg_stat_reset()/redémarrage — à confirmer sur une période
 -- d'activité représentative, pas juste après un restart récent.

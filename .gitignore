@@ -1,4 +1,6 @@
 output/
+# Configuration locale de qgisaudit-runner, copiée depuis qgisaudit_runner/config.example.yml
+config_qgis.yml
 __pycache__/
 *.pyc
 *.pyo

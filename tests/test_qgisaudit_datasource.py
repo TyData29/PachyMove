@@ -19,15 +19,15 @@ def test_parse_datasource_service_example_from_spec():
 
 def test_parse_datasource_embedded_example_from_spec():
     raw = (
-        "host=192.168.0.12 port=5432 dbname='CCPCAM' user='chloe' password='xxx' "
+        "host=10.0.0.12 port=5432 dbname='SIG' user='agent' password='xxx' "
         "key='id' table=\"aep\".\"conduites\" (geom)"
     )
     ds = parse_datasource(raw)
 
-    assert ds.get("host") == "192.168.0.12"
+    assert ds.get("host") == "10.0.0.12"
     assert ds.get("port") == "5432"
-    assert ds.get("dbname") == "CCPCAM"
-    assert ds.get("user") == "chloe"
+    assert ds.get("dbname") == "SIG"
+    assert ds.get("user") == "agent"
     assert ds.get("password") == "xxx"
     assert ds.schema == "aep"
     assert ds.table == "conduites"
@@ -35,7 +35,7 @@ def test_parse_datasource_embedded_example_from_spec():
 
 
 def test_parse_datasource_authcfg_example_with_spaces_in_table_name():
-    raw = 'host=192.168.0.12 dbname=\'CCPCAM\' authcfg=abc123 table="public"."Point de comptage" (geom)'
+    raw = 'host=10.0.0.12 dbname=\'SIG\' authcfg=abc123 table="public"."Point de comptage" (geom)'
     ds = parse_datasource(raw)
 
     assert ds.get("authcfg") == "abc123"
