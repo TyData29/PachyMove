@@ -110,11 +110,26 @@ class Sql:
 
     @staticmethod
     def litteral(texte: str) -> str:
+        """Comme quote_literal() : E'...' dès qu'il y a un antislash, pour que le texte
+        soit lu de la même façon quel que soit standard_conforming_strings."""
+        if "\\" in texte:
+            return "E'" + texte.replace("\\", "\\\\").replace("'", "''") + "'"
         return "'" + texte.replace("'", "''") + "'"
 
 
 def nom_lisible(schema: str, nom: str) -> str:
     return f"{schema}.{nom}"
+
+
+def marqueur(schema: str, nom: str) -> str:
+    """Début du commentaire d'une vue de transition vers schema.nom."""
+    return f"{PREFIXE_TRANSITION}{nom_lisible(schema, nom)},"
+
+
+def _commentaire(texte: str) -> str:
+    """Ligne de commentaire SQL. Un nom peut contenir un saut de ligne : il est remplacé,
+    sinon la suite du nom sortirait du commentaire."""
+    return "-- " + re.sub(r"[\r\n]+", " ", texte)
 
 
 # --------------------------------------------------------------------------
@@ -135,14 +150,15 @@ class _Plan:
     applique: bool = False  # déjà appliqué : seulement dans annuler et fin_transition
 
 
-def _ordre(r: Renommage, dest: tuple[str, str], cat: Catalogue) -> bool | None:
+def _ordre(r: Renommage, dest: tuple[str, str], occupes: set[tuple[str, str]]) -> bool | None:
     """Renommer avant de déplacer (True) ou l'inverse (False) : le nom intermédiaire doit
-    être libre, dans un sens comme dans l'autre. None : aucun des deux n'est libre."""
+    être libre, dans un sens comme dans l'autre. None : aucun des deux n'est libre.
+    occupes : noms pris au moment où la relation est traitée (catalogue et plans précédents)."""
     if r.ancien_schema == dest[0] or r.ancienne_table == dest[1]:
         return True
-    if (r.ancien_schema, dest[1]) not in cat.relations:
+    if (r.ancien_schema, dest[1]) not in occupes:
         return True
-    if (dest[0], r.ancienne_table) not in cat.relations:
+    if (dest[0], r.ancienne_table) not in occupes:
         return False
     return None
 
@@ -156,8 +172,13 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
         s.erreurs.append(f"aucune relation dans le(s) lot(s) {', '.join(lots)}")
         return s
 
-    # Contrôles sur l'ensemble de la correspondance : une destination unique, pas d'enchaînement.
-    origines = {r.origine: r for r in renommages}
+    # Contrôles sur l'ensemble de la correspondance : une origine et une destination uniques,
+    # pas d'enchaînement.
+    origines: dict[tuple[str, str], Renommage] = {}
+    for r in renommages:
+        if r.origine in origines:
+            s.erreurs.append(f"{nom_lisible(*r.origine)} : plusieurs lignes pour la meme relation")
+        origines.setdefault(r.origine, r)
     par_destination: dict[tuple[str, str], list[Renommage]] = {}
     for r in renommages:
         if r.destination and r.destination != r.origine:
@@ -174,6 +195,8 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
     plans: list[_Plan] = []
     ignorees: list[str] = []
     schemas_a_creer: list[str] = []
+    # Noms pris au fil des plans : un plan peut occuper le nom intermédiaire d'un suivant.
+    occupes = set(cat.relations)
 
     for r in choisis:
         ou = nom_lisible(*r.origine)
@@ -181,22 +204,29 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
         if dest is None:
             ignorees.append(f"{ou} : action {r.action} sans destination, rien n'est genere")
             continue
+        anciennes = [a for a, _ in r.colonnes]
+        doublons_src = sorted({a for a in anciennes if anciennes.count(a) > 1})
+        if doublons_src:
+            s.erreurs.append(f"{ou} : plusieurs lignes pour la colonne {', '.join(doublons_src)}")
+            continue
         origine = cat.relations.get(r.origine)
         arrivee = cat.relations.get(dest)
         deplacement = dest != r.origine
         transition = (origine is not None and origine.type_objet == "v"
-                      and (origine.commentaire or "").startswith(PREFIXE_TRANSITION + nom_lisible(*dest)))
+                      and (origine.commentaire or "").startswith(marqueur(*dest)))
 
         # Déjà appliqué (vue de transition à l'origine, ou origine absente) : rien à appliquer,
-        # mais la relation reste dans annuler et fin_transition.
+        # mais la relation reste dans annuler et fin_transition. La destination doit porter
+        # les nouveaux noms de colonnes, sinon ce n'est pas le résultat du script appliquer.
         if deplacement and arrivee is not None and (origine is None or transition):
             renommees = [(a, n) for a, n in r.colonnes if n is not None and n != a]
             manquantes = [n for _, n in renommees if n not in arrivee.colonnes]
-            if origine is None and manquantes:
-                s.erreurs.append(f"{ou} : relation introuvable dans la base ; {nom_lisible(*dest)} existe "
+            if manquantes:
+                constat = "vue de transition presente" if transition else "relation introuvable dans la base"
+                s.erreurs.append(f"{ou} : {constat} ; {nom_lisible(*dest)} existe "
                                  f"mais sans les colonnes {', '.join(manquantes)}")
                 continue
-            renommer_avant = _ordre(r, dest, cat)
+            renommer_avant = _ordre(r, dest, occupes)
             if renommer_avant is None:
                 s.erreurs.append(f"{ou} : deja appliquee, mais ni {nom_lisible(r.ancien_schema, dest[1])} ni "
                                  f"{nom_lisible(dest[0], r.ancienne_table)} ne sont libres pour l'annuler")
@@ -245,7 +275,10 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
             s.erreurs.append(f"{ou} : colonnes en double apres renommage : {', '.join(doublons)}")
             continue
 
-        renommer_avant = _ordre(r, dest, cat)
+        if deplacement and dest in occupes:
+            s.erreurs.append(f"{ou} : {nom_lisible(*dest)} est pris par une relation traitee avant")
+            continue
+        renommer_avant = _ordre(r, dest, occupes)
         if renommer_avant is None:
             s.erreurs.append(f"{ou} : ni {nom_lisible(r.ancien_schema, dest[1])} ni "
                              f"{nom_lisible(dest[0], r.ancienne_table)} ne sont libres pour l'etape intermediaire")
@@ -288,6 +321,10 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
             schemas_a_creer.append(dest[0])
         plans.append(_Plan(r, origine.type_objet, effectifs, renommer_avant, vue, origine.droits,
                            origine.proprietaire, revoquer))
+        if deplacement:
+            occupes.add(dest)
+            if vue is None:
+                occupes.discard(r.origine)
 
     if s.erreurs:
         return s
@@ -326,12 +363,31 @@ def _garde(q: Sql, schema: str, nom: str) -> str:
     return f"select {q.litteral(q.rel(schema, nom))}::regclass;  -- arret si le script appliquer n'a pas ete passe"
 
 
+def _garde_vue(q: Sql, r: Renommage) -> str:
+    """Arrête le script si l'ancien nom existe mais n'est pas la vue de transition vers la
+    nouvelle relation (commentaire posé par le script appliquer) : il ne doit pas être supprimé."""
+    ancien = q.litteral(q.rel(r.ancien_schema, r.ancienne_table))
+    attendu = marqueur(r.nouveau_schema, r.nouvelle_table)
+    message = f"{nom_lisible(r.ancien_schema, r.ancienne_table)} n'est pas la vue de transition attendue ({attendu}) : arret"
+    corps = (f"begin\n"
+             f"  if to_regclass({ancien}) is not null\n"
+             f"     and not starts_with(coalesce(obj_description(to_regclass({ancien}), 'pg_class'), ''), "
+             f"{q.litteral(attendu)}) then\n"
+             f"    raise exception '%', {q.litteral(message)};\n"
+             f"  end if;\n"
+             f"end\n")
+    tag = "$garde$"
+    while tag in corps:  # un nom qui contiendrait le délimiteur
+        tag = tag[:-1] + "_$"
+    return f"do {tag}\n{corps}{tag};"
+
+
 def _commentaires(lignes: list[str]) -> list[str]:
-    return [f"--   - {l}" for l in lignes]
+    return [_commentaire(f"  - {l}") for l in lignes]
 
 
 def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, invoker: bool) -> str:
-    out = [f"-- {l}" if l else "--" for l in entete.splitlines()]
+    out = [_commentaire(l) if l else "--" for l in entete.splitlines()]
     out += ["--", "-- Renomme les colonnes, renomme et deplace les relations, cree les vues de transition.",
             "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>",
             "-- Tout passe en une transaction : une erreur annule tout."]
@@ -349,7 +405,7 @@ def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, inv
         r = p.r
         mot = MOT_ALTER[p.type_objet]
         a_s, a_t, n_s, n_t = r.ancien_schema, r.ancienne_table, r.nouveau_schema, r.nouvelle_table
-        out.append(f"-- {nom_lisible(a_s, a_t)} -> {nom_lisible(n_s, n_t)}" + (f" (lot {r.lot})" if r.lot else ""))
+        out.append(_commentaire(f"{nom_lisible(a_s, a_t)} -> {nom_lisible(n_s, n_t)}" + (f" (lot {r.lot})" if r.lot else "")))
         for ancienne, nouvelle in p.colonnes:
             out.append(f"alter {mot} {q.rel(a_s, a_t)} rename column {q.ident(ancienne)} to {q.ident(nouvelle)};")
         if p.renommer_avant_deplacer:
@@ -366,8 +422,7 @@ def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, inv
             # security_invoker : droits et sécurité par ligne vérifiés pour l'utilisateur, comme sur la table.
             options = " with (security_invoker = true)" if invoker else ""
             out.append(f"create view {q.rel(a_s, a_t)}{options} as\nselect {cols}\nfrom {q.rel(n_s, n_t)};")
-            texte = (f"{PREFIXE_TRANSITION}{nom_lisible(n_s, n_t)}, a supprimer apres le repointage "
-                     f"des projets QGIS.")
+            texte = f"{marqueur(n_s, n_t)} a supprimer apres le repointage des projets QGIS."
             out.append(f"comment on view {q.rel(a_s, a_t)} is {q.litteral(texte)};")
             if p.proprietaire:
                 out.append(f"alter view {q.rel(a_s, a_t)} owner to {p.proprietaire};")
@@ -380,20 +435,21 @@ def _script_appliquer(plans, schemas, q: Sql, entete, avertissements, notes, inv
 
 
 def _script_annuler(plans, schemas, q: Sql, entete) -> str:
-    out = [f"-- {l}" if l else "--" for l in entete.splitlines()]
+    out = [_commentaire(l) if l else "--" for l in entete.splitlines()]
     out += ["--", "-- Inverse du script appliquer : supprime les vues de transition, remet les anciens noms.",
             "-- A lancer avec : psql -d <base> -X -v ON_ERROR_STOP=1 -f <ce fichier>"]
     if schemas:
         out += ["--", "-- Schemas crees par le script appliquer, a supprimer a la main s'ils sont vides :"]
-        out += [f"--   drop schema {q.ident(s)};" for s in schemas]
+        out += [_commentaire(f"  drop schema {q.ident(s)};") for s in schemas]
     out += ["", "begin;", ""]
     for p in reversed(plans):
         r = p.r
         mot = MOT_ALTER[p.type_objet]
         a_s, a_t, n_s, n_t = r.ancien_schema, r.ancienne_table, r.nouveau_schema, r.nouvelle_table
-        out.append(f"-- {nom_lisible(n_s, n_t)} -> {nom_lisible(a_s, a_t)}")
+        out.append(_commentaire(f"{nom_lisible(n_s, n_t)} -> {nom_lisible(a_s, a_t)}"))
         out.append(_garde(q, n_s, n_t))
         if p.vue is not None:
+            out.append(_garde_vue(q, r))
             out.append(f"drop view if exists {q.rel(a_s, a_t)};")
         if p.renommer_avant_deplacer:
             if a_s != n_s:
@@ -412,7 +468,7 @@ def _script_annuler(plans, schemas, q: Sql, entete) -> str:
 
 def _script_fin(plans, q: Sql, entete) -> str:
     vues = [p for p in plans if p.vue is not None]
-    out = [f"-- {l}" if l else "--" for l in entete.splitlines()]
+    out = [_commentaire(l) if l else "--" for l in entete.splitlines()]
     out += ["--", "-- Supprime les vues de transition, quand plus aucun projet ne les utilise.",
             "-- Verifier avant, pour chaque vue, qu'elle n'apparait plus dans pg_stat_statements :",
             "--   select calls, query from pg_stat_statements where query ilike '%<nom de la vue>%';",
@@ -420,6 +476,7 @@ def _script_fin(plans, q: Sql, entete) -> str:
             "", "begin;", ""]
     for p in vues:
         out.append(_garde(q, p.r.nouveau_schema, p.r.nouvelle_table))
+        out.append(_garde_vue(q, p.r))
         out.append(f"drop view if exists {q.rel(p.r.ancien_schema, p.r.ancienne_table)};")
     if not vues:
         out.append("-- Aucune vue de transition.")

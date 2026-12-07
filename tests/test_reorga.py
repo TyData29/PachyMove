@@ -157,7 +157,8 @@ def test_colonnes_en_double():
 
 def test_deja_applique():
     cat = catalogue({
-        ("eau", "aep_canalisation"): RelationCat("eau", "aep_canalisation", "r", colonnes=["id"]),
+        ("eau", "aep_canalisation"): RelationCat(
+            "eau", "aep_canalisation", "r", colonnes=["id", "diametre_mm", "date_pose", "commentaire_old", "geom"]),
     })
     cat.relations[("reseaux", "Canalisation AEP")] = RelationCat(
         "reseaux", "Canalisation AEP", "v", commentaire="Vue de transition vers eau.aep_canalisation, a supprimer")
@@ -174,6 +175,64 @@ def test_deja_applique():
     cat.relations[("ref", "commune")].colonnes = ["id", "nom", "ordre"]
     s = generer(renommages(), cat)
     assert "ref.commune rename column" not in s.appliquer
+
+
+def test_vue_de_transition_mais_destination_incoherente():
+    cat = catalogue({("eau", "aep_canalisation"): RelationCat("eau", "aep_canalisation", "r", colonnes=["id"])})
+    cat.relations[("reseaux", "Canalisation AEP")] = RelationCat(
+        "reseaux", "Canalisation AEP", "v", commentaire="Vue de transition vers eau.aep_canalisation, a supprimer")
+    e = "\n".join(generer(renommages(), cat).erreurs)
+    assert "vue de transition presente ; eau.aep_canalisation existe mais sans les colonnes diametre_mm" in e
+
+
+def test_garde_avant_suppression_de_vue():
+    s = generer(renommages(), catalogue())
+    for script in (s.annuler, s.fin_transition):
+        garde = script.index("do $garde$")
+        assert "starts_with(coalesce(obj_description(to_regclass('reseaux.\"Canalisation AEP\"'), 'pg_class'), ''), " \
+               "'Vue de transition vers eau.aep_canalisation,')" in script
+        assert "raise exception '%', " in script
+        assert garde < script.index('drop view if exists reseaux."Canalisation AEP";')
+    # le delimiteur change si un nom le contient
+    r = [Renommage(1, None, "test", "essai", "eau", "x$garde$y", "repointer")]
+    f = generer(r, catalogue()).fin_transition
+    assert "do $garde_$" in f and f.count("$garde_$") == 2
+
+
+def test_litteral_avec_antislash():
+    assert Sql.litteral("a\\b'c") == "E'a\\\\b''c'"
+    assert Sql.litteral("abc") == "'abc'"
+
+
+def test_saut_de_ligne_dans_un_nom_reste_en_commentaire():
+    r = [Renommage(1, "l\not", "test", "essai", "eau", "essai\nselect 1;", "repointer")]
+    s = generer(r, catalogue())
+    assert "-- test.essai -> eau.essai select 1; (lot l ot)" in s.appliquer.splitlines()
+    assert "-- eau.essai select 1; -> test.essai" in s.annuler.splitlines()
+    assert not any(l.startswith("select 1; (lot") for l in s.appliquer.splitlines())
+    assert "select 1; -> test.essai" not in s.annuler.splitlines()
+
+
+def test_doublons_dans_la_correspondance():
+    r = renommages()
+    r.append(Renommage(7, "eau", "reseaux", "Secteur", "eau", "secteur_bis", "repointer"))
+    assert any("reseaux.Secteur : plusieurs lignes pour la meme relation" in e for e in generer(r, catalogue()).erreurs)
+    r = renommages()
+    r[3].colonnes.append(("NOM", "libelle"))
+    assert any("plusieurs lignes pour la colonne NOM" in e for e in generer(r, catalogue()).erreurs)
+
+
+def test_nom_intermediaire_pris_par_un_plan_precedent():
+    cat = catalogue({("s3", "c"): RelationCat("s3", "c", "r", colonnes=["id"]),
+                     ("s1", "a"): RelationCat("s1", "a", "r", colonnes=["id"])})
+    r = [Renommage(1, None, "s3", "c", "s1", "b", "signaler"),
+         Renommage(2, None, "s1", "a", "s2", "b", "signaler")]
+    s = generer(r, cat)
+    assert not s.erreurs
+    # s1.b est pris par le premier plan : le second deplace d'abord, renomme ensuite
+    assert "alter table s1.a set schema s2;" in s.appliquer
+    assert "alter table s2.a rename to b;" in s.appliquer
+    assert "alter table s1.a rename to b;" not in s.appliquer
 
 
 def test_origine_absente():
