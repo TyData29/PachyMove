@@ -40,6 +40,14 @@ def conninfo_affichable(conninfo: str) -> str:
     return make_conninfo("", **p)
 
 
+def _hote_uri(hote: str) -> str:
+    """Hôte dans la partie serveur d'une URI : une adresse IPv6 entre crochets,
+    ses « : » gardés ; tout autre caractère réservé est encodé."""
+    if ":" in hote:
+        return "[" + quote(hote.strip("[]"), safe=":") + "]"
+    return quote(hote, safe="")
+
+
 def chemin_projet(conninfo: str, schema: str, nom: str) -> str:
     """Chemin du projet au format d'URI de QGIS, sans utilisateur ni mot de
     passe : `postgresql:///?service=s&schema=x&project=nom`, ou
@@ -50,7 +58,7 @@ def chemin_projet(conninfo: str, schema: str, nom: str) -> str:
     if p.get("service"):
         debut, params = "postgresql:///", {"service": p["service"]}
     else:
-        debut = f"postgresql://{quote(p.get('host', ''), safe='')}:{p.get('port', '5432')}/"
+        debut = f"postgresql://{_hote_uri(p.get('host', ''))}:{p.get('port', '5432')}/"
         params = {"dbname": p.get("dbname", "")}
     params.update(schema=schema, project=nom)
     return f"{debut}?{urlencode(params, quote_via=quote, safe='')}"

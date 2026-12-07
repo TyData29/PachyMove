@@ -21,6 +21,13 @@ def test_chemin_projet_encode_les_valeurs():
                       "&project=Plan%20r%C3%A9seau%20%26%20secteurs%20%232")
 
 
+def test_chemin_projet_hote_ipv6_entre_crochets():
+    assert chemin_projet("host=::1 dbname=sig", "qgis", "Plan") == (
+        "postgresql://[::1]:5432/?dbname=sig&schema=qgis&project=Plan")
+    assert chemin_projet("host=fe80::1%eth0 port=5433 dbname=sig", "qgis", "Plan").startswith(
+        "postgresql://[fe80::1%25eth0]:5433/")
+
+
 def test_conninfo_affichable_retire_le_mot_de_passe():
     assert "secret" not in conninfo_affichable("host=10.0.0.5 dbname=sig user=moi password=secret")
     assert "user=moi" in conninfo_affichable("host=10.0.0.5 dbname=sig user=moi password=secret")
