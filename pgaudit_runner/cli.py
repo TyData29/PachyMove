@@ -279,7 +279,7 @@ def dashboard_cmd(input_dir: Path, output_file: Optional[Path], max_rows: int) -
 
 @cli.command(name="reorga-sql")
 @click.option("--host", default=None, help="Hôte PostgreSQL")
-@click.option("--port", default=5432, show_default=True, type=int)
+@click.option("--port", default=None, type=int, help="Port PostgreSQL (défaut : celui du service, sinon 5432)")
 @click.option("--user", default=None, help="Utilisateur PostgreSQL")
 @click.option("--service", default=None, help="Nom de service pg_service.conf")
 @click.option("--dbname", required=True, help="Base à réorganiser")
@@ -352,34 +352,46 @@ def _source(valeur: str) -> tuple[str, str | None]:
 
 @cli.command(name="reorga-proposer")
 @click.option("--host", default=None, help="Hôte PostgreSQL")
-@click.option("--port", default=5432, show_default=True, type=int)
+@click.option("--port", default=None, type=int, help="Port PostgreSQL (défaut : celui du service, sinon 5432)")
 @click.option("--user", default=None, help="Utilisateur PostgreSQL")
 @click.option("--service", default=None, help="Nom de service pg_service.conf")
 @click.option("--dbname", required=True, help="Base à réorganiser")
 @click.option("--schema", "schema_cfg", default="reorga_cfg", show_default=True,
               help="Schéma des tables de correspondance")
-@click.option("--source", "sources", multiple=True, required=True,
+@click.option("--source", "sources", multiple=True,
               help="Schéma actuel, ou schéma=schéma_arrivée (répétable). "
                    "Sans arrivée : le nom du schéma normalisé")
-@click.option("--lot", default=None, help="Lot des lignes ajoutées (défaut : le schéma d'arrivée)")
+@click.option("--regles", default=None, type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Fichier YAML des règles de nommage (thème, étape, forme du nom), à la place de --source")
+@click.option("--lot", default=None, help="Lot des lignes ajoutées (défaut : celui des règles, sinon le schéma d'arrivée)")
 @click.option(
     "--output-dir", "output_dir", default="output", show_default=True,
     type=click.Path(file_okay=False, path_type=Path),
     help="Dossier du script généré",
 )
-def reorga_proposer_cmd(host, port, user, service, dbname, schema_cfg, sources, lot, output_dir: Path) -> None:
+def reorga_proposer_cmd(host, port, user, service, dbname, schema_cfg, sources, regles, lot,
+                        output_dir: Path) -> None:
     """Propose la correspondance des relations de quelques schémas.
 
     Écrit un script SQL qui ajoute aux tables de correspondance une ligne par
     relation des schémas --source (nom normalisé selon la charte, schéma
-    d'arrivée donné) et une ligne par colonne à renommer. Les relations déjà
-    présentes ne sont pas reprises. N'exécute rien : le script est à relire
-    puis à passer avec psql.
+    d'arrivée donné) et une ligne par colonne à renommer. Avec --regles, les
+    schémas, leurs arrivées et les exceptions par table viennent d'un fichier
+    YAML. Les relations déjà présentes ne sont pas reprises. N'exécute rien :
+    le script est à relire puis à passer avec psql.
     """
+    if bool(sources) == bool(regles):
+        raise click.ClickException("donner --source (une ou plusieurs fois) ou --regles, pas les deux")
     try:
-        couples = [_source(s) for s in sources]
-    except click.BadParameter as exc:
+        if regles:
+            couples, lot_regles = reorga_proposition.lire_regles(regles)
+            lot = lot or lot_regles
+        else:
+            couples = [reorga_proposition.Source(*_source(s)) for s in sources]
+    except (click.BadParameter, ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
+    except Exception as exc:  # YAML mal formé
+        raise click.ClickException(f"{regles} : {exc}") from exc
     try:
         password = resolve_password(host, port, user, dbname, service=service)
         with open_connection(host, port, user, dbname, service=service, password=password) as conn:
@@ -388,6 +400,8 @@ def reorga_proposer_cmd(host, port, user, service, dbname, schema_cfg, sources, 
         raise click.ClickException(str(exc)) from exc
 
     prop = reorga_proposition.proposer(couples, relations, existantes, destinations, lot)
+    for i in prop.inutilisees:
+        click.echo(f"Attention : {i}", err=True)
     if prop.erreurs:
         click.echo("Aucun script écrit :", err=True)
         for e in prop.erreurs:
@@ -402,7 +416,8 @@ def reorga_proposer_cmd(host, port, user, service, dbname, schema_cfg, sources, 
     entete = (
         f"Proposition de correspondance pour la base {dbname}, generee le {datetime.now():%d/%m/%Y %H:%M} "
         f"par pgaudit-runner reorga-proposer\n"
-        f"Schemas : {', '.join(f'{a} -> {b or reorga_proposition.normaliser(a)}' for a, b in couples)}"
+        f"Schemas : {', '.join(f'{c.schema} -> {c.arrivee or reorga_proposition.normaliser(c.schema)}' for c in couples)}"
+        + (f"\nRegles : {regles.name}" if regles else "")
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     base_fichier = re.sub(r"[^\w-]", "_", dbname)

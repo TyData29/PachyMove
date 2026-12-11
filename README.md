@@ -32,10 +32,31 @@ pgaudit-runner analyze-logs --input-dir chemin/vers/logs --output output/connexi
 `pgaudit-runner reorga-proposer` pré-remplit les tables de correspondance pour quelques schémas à la fois :
 
 ```powershell
-pgaudit-runner reorga-proposer --host srv-pg --user tydata --dbname sig --source bd_carthage=ref_hydro --source referential=ref_admin [--lot pilote] [--schema reorga_cfg] [--output-dir output/]
+pgaudit-runner reorga-proposer --host srv-pg --user tydata --dbname sig --source bd_carthage=ref_hydro --source referentiel=ref_admin [--lot pilote] [--schema reorga_cfg] [--output-dir output/]
+pgaudit-runner reorga-proposer --service sig --dbname sig --regles regles.yml [--schema reorga_cfg]
 ```
 
+Avec `--service`, le port et l'hôte sont ceux du service, sauf si `--port` ou `--host` sont donnés.
+
 - `--source schema=arrivee` (répétable) : toutes les relations du schéma vont dans le schéma d'arrivée. Sans `=arrivee`, le schéma d'arrivée est le nom du schéma normalisé.
+- `--regles regles.yml`, à la place de `--source` : les schémas d'arrivée sont calculés à partir d'un thème et d'une étape, selon une forme écrite une seule fois (`forme_schema`). Passer d'une charte en suffixe (`bd_topo_ref`) à une charte en préfixe (`ref_bd_topo`) ne demande que de changer cette ligne. Exemple :
+
+```yaml
+forme_schema: "{theme}_{etape}"   # ou "{etape}_{theme}"
+lot: referentiels                 # facultatif, --lot l'emporte
+schemas:
+  BDTOPO: {theme: bd_topo, etape: ref}
+  localisation: {theme: atlas}    # sans étape : le thème seul
+  referentiel:
+    theme: limites_administratives
+    etape: ref
+    tables:                       # exceptions, la première qui correspond (casse comprise, jokers * et ?)
+      - {motif: "CC_REF_VOI_*", theme: voirie}
+      - {motif: "Zones_urbanisées", theme: sol_occupation, nom: zone_urbanisee}
+      - {motif: limite_terre_mer, remplacee_par: BDTOPO.limite_terre_mer}
+```
+
+  Une exception garde l'étape de son schéma, sauf si elle en donne une. `nom` impose le nom d'arrivée. `remplacee_par` traite une copie d'une autre table : elle reste où elle est, une ligne de `cible` envoie ses couches vers la destination de l'original, et elle se supprime à la main après le repointage. Un motif qui ne correspond à aucune table est signalé.
 - Noms proposés selon une charte simple : minuscules, sans accent, lettres, chiffres et un seul `_`. Un nom déjà pris dans le schéma d'arrivée, ou déjà prévu dans la correspondance, reçoit un suffixe `_2`, `_3`...
 - Une ligne `colonne` par colonne dont le nom change à la normalisation. Deux colonnes qui donneraient le même nom ne sont pas renommées.
 - Les points à vérifier sont notés dans `relation.commentaire` : nom de plus de 30 caractères, date ou version dans le nom, nom de travail (`test`, `old`, `copie`...), vue, nom déjà pris, colonnes en double.
@@ -62,13 +83,14 @@ Chaque script tient en une transaction : une erreur annule tout.
 
 - **Droits** : les droits existants sont conservés. Ceux d'une relation la suivent quand elle est renommée ou déplacée, séquences comprises. Ceux d'un schéma ne suivent pas : un schéma créé par le script reçoit le propriétaire, les droits (usage, création) et les privilèges par défaut (`ALTER DEFAULT PRIVILEGES ... IN SCHEMA`) de son schéma d'origine. Si ses relations viennent de plusieurs schémas aux droits différents, la génération s'arrête : créer le schéma avant, avec les droits voulus. Un rôle qui a des droits sur une relation déplacée mais pas l'usage du schéma d'arrivée est signalé : il n'y aura plus accès.
 - **Description** : `relation.description` devient le commentaire de la relation à son nouvel emplacement (`COMMENT ON`). Vide : le commentaire actuel est gardé.
+- **Table sans clé primaire** : QGIS la lit par son `ctid` (`key='tid'`), qu'une vue n'a pas. Le script appliquer lui ajoute une colonne `id` (ou `id_reorga` si `id` est pris) en identité `BY DEFAULT` et clé primaire, reconnue à son commentaire : le script annuler la retire, même regénéré après coup. Les couches de la table sont cassées du script appliquer au repointage, qui passe leur clé à la nouvelle colonne : repointer aussitôt. Une table partitionnée sans clé primaire est seulement signalée.
 - **Valeurs par défaut** : celles de la table (le `nextval` d'un `serial` ou d'une identité `BY DEFAULT`, une date du jour...) sont reportées sur la vue de transition, pour que QGIS les voie en saisie. Une identité `GENERATED ALWAYS` ou une colonne générée est signalée : saisie par la vue à tester.
 - **Verrou** : chaque script commence par `set local lock_timeout` (`--lock-timeout`, 5 s par défaut). Une table utilisée pendant le passage (saisie ouverte dans QGIS) arrête le script au bout de ce délai, sans rien changer, au lieu de bloquer tous les utilisateurs derrière lui.
 - **État** : chaque script met à jour la colonne `etat` des relations qu'il traite, dans sa transaction (`applique`, `a_faire` pour annuler, `termine` pour fin_transition). Les relations à l'état `termine` ne sont plus reprises dans les scripts, mais leurs noms d'arrivée restent contrôlés. Un état qui ne colle pas à la base (correspondance copiée depuis une autre base, par exemple) est signalé en tête du script appliquer.
 - **Format** : les tables de correspondance doivent avoir les colonnes `etat` et `description` (format 3) : relancer `sql/correspondance.sql` du toolkit les ajoute.
 
 - **Arrêt sans rien écrire** si la correspondance ne colle pas à la base : relation ou colonne introuvable, relation ou colonne présente sur plusieurs lignes, nom d'arrivée déjà pris, aucun nom intermédiaire libre (en tenant compte des déplacements précédents du même script), deux relations vers la même destination, relation déjà appliquée en apparence mais destination sans les colonnes attendues, enchaînement (A vers B et B vers C), colonnes renommées en chaîne ou échangées, colonnes en double après renommage, relation avec sécurité par ligne avant PostgreSQL 15 (la vue de transition la contournerait).
-- **À relire, en tête du script appliquer** : déclencheurs dont la fonction peut citer une colonne renommée, colonnes sans nouveau nom (conservées), colonnes renommées sur place (pas de vue de transition possible), cibles de profil qui n'existent pas encore (vues à créer avant le repointage), schémas créés et le schéma dont ils reçoivent les droits, rôles sans usage du schéma d'arrivée, identités `GENERATED ALWAYS` et colonnes générées, droits par colonne non reportés.
+- **À relire, en tête du script appliquer** : déclencheurs dont la fonction peut citer une colonne renommée, colonnes sans nouveau nom (conservées), colonnes renommées sur place (pas de vue de transition possible), cibles de profil qui n'existent pas encore et ne sont la destination d'aucune relation (vues à créer avant le repointage), clés primaires ajoutées, schémas créés et le schéma dont ils reçoivent les droits, rôles sans usage du schéma d'arrivée, identités `GENERATED ALWAYS` et colonnes générées, droits par colonne non reportés.
 - **Annuler regénéré après coup** : pour une relation déjà appliquée au moment de la génération, le commentaire d'origine n'est plus connu. Garder le script annuler généré avant le passage.
 - **Relance** : une relation déjà déplacée n'est pas réappliquée, mais reste dans les scripts annuler et fin_transition. Elle est reconnue à sa vue de transition, ou, sans vue, à une destination qui porte les colonnes attendues. `--lot` (répétable) limite le passage à un lot.
 - Seules les colonnes sans profil sont renommées physiquement. Les relations à signaler sans destination (suppression, archivage à décider) ne génèrent rien. Celles qui ont une destination sont déplacées sans vue de transition.

@@ -111,3 +111,12 @@ def test_open_connection_skips_work_mem_when_not_provided():
             pass
 
     mock_conn.execute.assert_not_called()
+
+
+def test_sans_port_celui_du_service_s_applique():
+    # Un port non donné reste None : libpq prend alors celui du service, pas 5432.
+    with patch("psycopg.connect", return_value=MagicMock()) as mock_connect:
+        resolve_password(None, None, None, "d", service="maquette")
+    params = mock_connect.call_args.kwargs
+    assert params["port"] is None and params["service"] == "maquette"
+    assert "port" not in psycopg.conninfo.make_conninfo(**{k: v for k, v in params.items() if k != "autocommit"})
