@@ -6,7 +6,9 @@ SELECT n.nspname                          AS schema_,
        c.relowner::regrole::text          AS proprietaire,
        obj_description(c.oid, 'pg_class') AS commentaire,
        c.relrowsecurity                   AS rls,
-       c.relispartition                   AS partition
+       c.relispartition                   AS partition,
+       EXISTS (SELECT 1 FROM pg_constraint k
+               WHERE k.conrelid = c.oid AND k.contype = 'p') AS cle_primaire
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
