@@ -21,6 +21,7 @@ créer à part ; le script signale celles qui n'existent pas.
 """
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -245,8 +246,8 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
     schemas_a_creer: list[str] = []
     # Noms pris au fil des plans : un plan peut occuper le nom intermédiaire d'un suivant.
     occupes = set(cat.relations)
-    # Cibles valables : relations de la base, et destinations que la correspondance prévoit.
-    existeront = set(cat.relations) | {r.destination for r in renommages if r.destination}
+    # Cibles valables : relations de la base, et destinations que ce script crée.
+    existeront = set(cat.relations) | {r.destination for r in choisis if r.destination and r.origine in cat.relations}
 
     for r in choisis:
         ou = nom_lisible(*r.origine)
@@ -359,7 +360,8 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
             if origine.droits_colonne:
                 s.avertissements.append(f"{ou} : droits par colonne non reportes sur la vue de transition")
             if origine.type_objet == "r" and not origine.cle_primaire:
-                cle = next(c for c in ("id", "id_reorga", "id_reorga_2") if c not in finales)
+                noms = itertools.chain(("id", "id_reorga"), (f"id_reorga_{i}" for i in itertools.count(2)))
+                cle = next(c for c in noms if c not in finales)
                 s.avertissements.append(
                     f"{ou} : sans cle primaire, colonne {cle} ajoutee en cle primaire. Ses couches QGIS "
                     f"(key='tid') sont cassees du script appliquer au repointage, qui passe leur cle a {cle}")
