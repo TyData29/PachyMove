@@ -21,12 +21,16 @@ créer à part ; le script signale celles qui n'existent pas.
 """
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 QUERIES_DIR = Path(__file__).resolve().parents[1] / "queries" / "reorga"
 PREFIXE_TRANSITION = "Vue de transition vers "
+# Commentaire de la clé primaire ajoutée à une table qui n'en a pas : le script annuler la
+# reconnaît à ce commentaire, même regénéré après le passage du script appliquer.
+CLE_AJOUTEE = "Cle primaire ajoutee par la reorganisation, pour QGIS"
 MOT_ALTER = {"r": "table", "p": "table", "v": "view", "m": "materialized view", "f": "foreign table"}
 _SIMPLE_RE = re.compile(r"^[a-z_][a-z0-9_$]*$")
 _DUREE_RE = re.compile(r"^\d+(ms|s|min)$")
@@ -49,6 +53,7 @@ class RelationCat:
     droits: list[tuple[str, str, bool]] = field(default_factory=list)  # bénéficiaire (déjà en SQL), privilège, transmissible
     declencheurs: list[tuple[str, str]] = field(default_factory=list)  # nom, fonction
     rls: bool = False  # sécurité par ligne activée
+    cle_primaire: bool = True  # sans clé primaire, QGIS lit la table par son ctid (key='tid')
     # Colonnes avec valeur par défaut (à reporter sur la vue de transition), identité
     # GENERATED ALWAYS et colonnes générées (saisie par la vue à vérifier).
     colonnes_defaut: set[str] = field(default_factory=set)
@@ -180,6 +185,7 @@ class _Plan:
     applique: bool = False  # déjà appliqué : seulement dans annuler et fin_transition
     commentaire_avant: str | None = None
     defauts: list[tuple[str, str]] = field(default_factory=list)  # colonnes de la vue avec défaut : (finale, ancienne)
+    cle: str | None = None  # clé primaire ajoutée (table sans clé primaire), nom de la colonne
 
 
 def _ordre(r: Renommage, dest: tuple[str, str], occupes: set[tuple[str, str]]) -> bool | None:
@@ -240,6 +246,8 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
     schemas_a_creer: list[str] = []
     # Noms pris au fil des plans : un plan peut occuper le nom intermédiaire d'un suivant.
     occupes = set(cat.relations)
+    # Cibles valables : relations de la base, et destinations que ce script crée.
+    existeront = set(cat.relations) | {r.destination for r in choisis if r.destination and r.origine in cat.relations}
 
     for r in choisis:
         ou = nom_lisible(*r.origine)
@@ -343,6 +351,7 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
                     f"qui les utilisent sont cassees jusqu'au repointage")
 
         revoquer: list[str] = []
+        cle = None
         if vue is not None:
             if origine.rls and cat.version < VERSION_SECURITY_INVOKER:
                 s.erreurs.append(f"{ou} : securite par ligne activee ; avant PostgreSQL 15, la vue de transition "
@@ -350,6 +359,16 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
                 continue
             if origine.droits_colonne:
                 s.avertissements.append(f"{ou} : droits par colonne non reportes sur la vue de transition")
+            if origine.type_objet == "r" and not origine.cle_primaire:
+                noms = itertools.chain(("id", "id_reorga"), (f"id_reorga_{i}" for i in itertools.count(2)))
+                cle = next(c for c in noms if c not in finales)
+                s.avertissements.append(
+                    f"{ou} : sans cle primaire, colonne {cle} ajoutee en cle primaire. Ses couches QGIS "
+                    f"(key='tid') sont cassees du script appliquer au repointage, qui passe leur cle a {cle}")
+            elif origine.type_objet == "p" and not origine.cle_primaire:
+                s.avertissements.append(
+                    f"{ou} : table partitionnee sans cle primaire, QGIS la lit par son ctid (key='tid'), qu'une "
+                    f"vue n'a pas : ses couches sont cassees du script appliquer au repointage")
             defaut = cat.droits_defaut.get(r.ancien_schema, set()) | cat.droits_defaut.get(None, set())
             revoquer = sorted(defaut - {origine.proprietaire})
             if origine.identite_toujours:
@@ -367,7 +386,7 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
                 s.avertissements.append(
                     f"{ou} : declencheur {nom_decl} ({fonction}) : verifier les noms de colonnes dans la fonction")
         for profil, schema_c, table_c in r.cibles:
-            if (schema_c, table_c) != dest and (schema_c, table_c) not in cat.relations:
+            if (schema_c, table_c) != dest and (schema_c, table_c) not in existeront:
                 qui = f"profil {profil}" if profil else "cible par defaut"
                 s.avertissements.append(
                     f"{ou} : la cible {nom_lisible(schema_c, table_c)} ({qui}) n'existe pas, "
@@ -381,7 +400,7 @@ def generer(renommages: list[Renommage], cat: Catalogue, lots: list[str] | None 
         defauts = [(f, a) for f, a in vue if a in origine.colonnes_defaut] if vue else []
         plans.append(_Plan(r, origine.type_objet, effectifs, renommer_avant, vue, origine.droits,
                            origine.proprietaire, revoquer,
-                           commentaire_avant=origine.commentaire, defauts=defauts))
+                           commentaire_avant=origine.commentaire, defauts=defauts, cle=cle))
         if deplacement:
             occupes.add(dest)
             if vue is None:
@@ -547,6 +566,22 @@ def _garde_vue(q: Sql, r: Renommage) -> str:
     return f"do {tag}\n{corps}{tag};"
 
 
+def _retirer_cle(q: Sql, schema: str, nom: str) -> str:
+    """Supprime la clé primaire ajoutée par le script appliquer, reconnue à son commentaire."""
+    table = q.litteral(q.rel(schema, nom))
+    corps = (f"declare c text;\n"
+             f"begin\n"
+             f"  select a.attname into c from pg_attribute a\n"
+             f"  where a.attrelid = {table}::regclass and a.attnum > 0 and not a.attisdropped\n"
+             f"    and col_description(a.attrelid, a.attnum) = {q.litteral(CLE_AJOUTEE)};\n"
+             f"  if c is not null then\n"
+             f"    execute format('alter table %s drop column %I', {table}, c);\n"
+             f"  end if;\n"
+             f"end\n")
+    tag = _dollar(corps, "cle")
+    return f"do {tag}\n{corps}{tag};"
+
+
 def _commentaires(lignes: list[str]) -> list[str]:
     return [_commentaire(f"  - {l}") for l in lignes]
 
@@ -587,6 +622,10 @@ def _script_appliquer(plans, creations: list[str], q: Sql, entete, avertissement
             out.append(f"alter {mot} {q.rel(n_s, a_t)} rename to {q.ident(n_t)};")
         if r.description:
             out.append(f"comment on {mot} {q.rel(n_s, n_t)} is {q.litteral(r.description)};")
+        if p.cle:
+            out.append(f"alter table {q.rel(n_s, n_t)} add column {q.ident(p.cle)} integer "
+                       f"generated by default as identity primary key;")
+            out.append(f"comment on column {q.rel(n_s, n_t)}.{q.ident(p.cle)} is {q.litteral(CLE_AJOUTEE)};")
         if p.vue is not None:
             cols = ",\n       ".join(
                 q.ident(f) if f == a else f"{q.ident(f)} as {q.ident(a)}" for f, a in p.vue)
@@ -631,6 +670,8 @@ def _script_annuler(plans, schemas, q: Sql, entete, maj: list[str], verrou: list
         if p.vue is not None:
             out.append(_garde_vue(q, r))
             out.append(f"drop view if exists {q.rel(a_s, a_t)};")
+        if p.type_objet == "r" and (p.cle or p.applique):
+            out.append(_retirer_cle(q, n_s, n_t))
         if p.renommer_avant_deplacer:
             if a_s != n_s:
                 out.append(f"alter {mot} {q.rel(n_s, n_t)} set schema {q.ident(a_s)};")
@@ -719,7 +760,8 @@ def charger(conn, schema_cfg: str = "reorga_cfg") -> tuple[list[Renommage], Cata
 
     relations = {
         (l["schema_"], l["relation"]): RelationCat(l["schema_"], l["relation"], l["type_objet"],
-                                                   l["commentaire"], l["proprietaire"], rls=l["rls"])
+                                                   l["commentaire"], l["proprietaire"], rls=l["rls"],
+                                                   cle_primaire=l["cle_primaire"])
         for l in cur.execute(_requete("relations.sql")).fetchall()
     }
     schemas = {l["schema_"] for l in cur.execute(_requete("schemas.sql")).fetchall()}

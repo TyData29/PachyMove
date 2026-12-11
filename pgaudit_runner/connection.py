@@ -11,7 +11,7 @@ from psycopg import sql as pgsql
 
 def resolve_password(
     host: str,
-    port: int,
+    port: Optional[int],
     user: str,
     dbname: str,
     service: Optional[str] = None,
@@ -46,7 +46,7 @@ def resolve_password(
 @contextmanager
 def open_connection(
     host: str,
-    port: int,
+    port: Optional[int],
     user: str,
     dbname: str,
     service: Optional[str] = None,
