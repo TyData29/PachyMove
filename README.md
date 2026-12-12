@@ -95,6 +95,39 @@ Chaque script tient en une transaction : une erreur annule tout.
 - **Relance** : une relation déjà déplacée n'est pas réappliquée, mais reste dans les scripts annuler et fin_transition. Elle est reconnue à sa vue de transition, ou, sans vue, à une destination qui porte les colonnes attendues. `--lot` (répétable) limite le passage à un lot.
 - Seules les colonnes sans profil sont renommées physiquement. Les relations à signaler sans destination (suppression, archivage à décider) ne génèrent rien. Celles qui ont une destination sont déplacées sans vue de transition.
 
+### Corrections N1 : index spatiaux et géométries invalides (hors manifeste)
+
+`pgaudit-runner n1-sql` écrit les scripts qui créent les index spatiaux manquants et corrigent les géométries invalides. Pour les géométries, il suit la méthode « repérer, noter dans une table d'anomalies, corriger dans une étape dédiée » : la géométrie d'origine reste dans la table d'anomalies, qui sert de sauvegarde, de liste à relire et de retour au producteur.
+
+```powershell
+pgaudit-runner n1-sql --service sig --dbname sig --provenance provenances.yml [--schema reorga_cfg] [--inclure eau_potable] [--exclure "cadastre*"] [--lock-timeout 5s] [--output-dir output/]
+```
+
+La provenance dit ce qui se corrige sur place. Fichier YAML, motifs de schéma ou de `schéma.table` (un motif de table l'emporte sur un motif de schéma) :
+
+```yaml
+interne: [eau_potable, assainissement, "reseaux*", urbanisme.parcelles_bimby]   # saisie : corrigée sur place
+externe: [BDTOPO, TVB, "cadastre*"]                                             # reçue : corrigée au rechargement
+```
+
+Une table qui ne correspond à aucun motif est `a_classer` : ses anomalies sont notées, jamais corrigées. Sans `--provenance`, rien n'est corrigé.
+
+La commande lit le catalogue et n'exécute rien. Elle écrit cinq fichiers, à relire puis à passer avec `psql -X -v ON_ERROR_STOP=1 -f` :
+
+| Fichier | Contenu |
+|---|---|
+| `n1_<base>_<horodatage>_index_spatiaux.sql` | Un `CREATE INDEX CONCURRENTLY ... USING gist` par colonne géométrique de table ou de vue matérialisée sans index spatial valide. La saisie continue pendant la création. **Sans `-1`** : la création concurrente ne passe pas dans une transaction. Un index invalide laissé par une création interrompue est supprimé puis recréé à la génération suivante. Nom : `<table>_<colonne>_gist`, raccourci avec une empreinte au-delà de 63 octets, suffixé s'il est pris. Une table partitionnée est signalée et laissée en commentaire : pas de création concurrente possible. |
+| `..._index_spatiaux_annuler.sql` | Supprime les index créés (`DROP INDEX CONCURRENTLY`). |
+| `..._geometries_detecter.sql` | Crée au besoin `<schéma>.geometrie_anomalie`, puis y note chaque géométrie invalide : clé primaire de la ligne (`jsonb`), provenance, raison (`ST_IsValidReason`), géométrie d'origine, géométrie corrigée (`ST_MakeValid`, ramenée à la famille et au caractère multiple de la colonne), `corrigeable` (correction non vide, valide, du type de la colonne), écart relatif de surface ou de longueur. Aucune table de données n'est modifiée. Se rejoue : une anomalie déjà notée est mise à jour, une anomalie qui a disparu passe à `resolue`. Finit par le bilan par provenance. |
+| `..._geometries_corriger.sql` | Pour les tables de provenance interne, une transaction par table : écrit la géométrie corrigée des lignes `corrigeable`, **seulement si leur géométrie n'a pas changé depuis la détection**, et passe l'anomalie à `corrigee`. Les déclencheurs de la table s'exécutent. |
+| `..._geometries_annuler.sql` | Remet la géométrie d'origine des lignes corrigées, si elles n'ont pas changé depuis la correction, et passe l'anomalie à `annulee`. Couvre toutes les provenances. |
+
+- **Relire avant de corriger** : la table d'anomalies se charge dans QGIS (`geom_origine` et `geom_corrigee`, filtrées sur une table). Trier par `ecart` repère les corrections qui changent beaucoup la forme. Passer `corrigeable` à `false` refuse une correction.
+- **Table sans clé primaire** : ses anomalies sont notées avec le `ctid`, sans correction possible. Signalée si elle est de provenance interne.
+- **Vue matérialisée** : détectée, jamais corrigée (elle se recalcule).
+- **Changer une provenance** : modifier le fichier, regénérer, relancer la détection (elle met la provenance à jour).
+- La table d'anomalies et le schéma de `--schema` sont hors périmètre. `--inclure` et `--exclure` (répétables) prennent les mêmes motifs que le fichier de provenance.
+
 ---
 
 ## Installation
@@ -300,7 +333,7 @@ Si au moins une requête déclare `expect_rows`, ou expose des colonnes `severit
 
 ## Limitations
 
-- L'outil est conçu pour l'audit et la génération de rapports, pas pour exécuter des migrations. Il ne modifie jamais la base : `reorga-sql` écrit des scripts à relire, sans les exécuter.
+- L'outil est conçu pour l'audit et la génération de rapports, pas pour exécuter des migrations. Il ne modifie jamais la base : `reorga-sql` et `n1-sql` écrivent des scripts à relire, sans les exécuter.
 - Par exemple, il n'est pas possible de comparer la matrice de droits à une cible YAML et générer les `GRANT`/`REVOKE` correctifs — c'est volontairement hors scope de l'audit des droits car nature différente (comparaison + génération de code, pas lecture seule + rapport). Cela pourra éventuellement devenir un outil séparé une fois une matrice réelle validée.
 
 ---
