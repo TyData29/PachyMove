@@ -57,13 +57,17 @@ def test_lire_provenances(tmp_path):
 
 
 def test_nom_index():
-    assert nom_index("parcelle", "geom", set(), set()) == "parcelle_geom_gist"
-    assert nom_index("parcelle", "geom", {"parcelle_geom_gist"}, set()) == "parcelle_geom_gist_2"
+    pris = {"parcelle_geom_gist"}
+    assert nom_index("parcelle", "geom", set(), {}) == "parcelle_geom_gist"
+    assert nom_index("parcelle", "geom", pris, {}) == "parcelle_geom_gist_2"
     # Index invalide laisse par une creation interrompue : meme nom, supprime puis recree.
-    assert nom_index("parcelle", "geom", {"parcelle_geom_gist"}, {"parcelle_geom_gist"}) == "parcelle_geom_gist"
-    long = nom_index("é" * 40, "geom", set(), set())
+    assert nom_index("parcelle", "geom", pris, {"parcelle_geom_gist": ("parcelle", "geom")}) == "parcelle_geom_gist"
+    # Index invalide sur une autre cible : son nom reste pris.
+    assert nom_index("parcelle", "geom", pris, {"parcelle_geom_gist": ("parcelle", "geom_centre")}) \
+        == "parcelle_geom_gist_2"
+    long = nom_index("é" * 40, "geom", set(), {})
     assert len(long.encode("utf-8")) <= 63 and long.endswith("_gist")
-    assert long != nom_index("é" * 41, "geom", set(), set())
+    assert long != nom_index("é" * 41, "geom", set(), {})
 
 
 def test_expression_de_correction_selon_le_type():
@@ -90,10 +94,19 @@ def test_index_spatiaux():
 def test_index_invalide_supprime_puis_recree():
     cat = catalogue()
     cat.noms["TVB"] = {"grain_bocager_geom_gist"}
-    cat.index_invalides = {("TVB", "grain_bocager_geom_gist")}
+    cat.index_invalides = {("TVB", "grain_bocager_geom_gist"): ("grain_bocager", "geom")}
     i = generer(cat, PROVENANCES).index_spatiaux
     assert i.index('drop index concurrently if exists "TVB".grain_bocager_geom_gist;') \
         < i.index('create index concurrently if not exists grain_bocager_geom_gist on "TVB".grain_bocager')
+
+
+def test_index_invalide_d_une_autre_table_garde():
+    cat = catalogue()
+    cat.noms["TVB"] = {"grain_bocager_geom_gist"}
+    cat.index_invalides = {("TVB", "grain_bocager_geom_gist"): ("haie", "geom")}
+    i = generer(cat, PROVENANCES).index_spatiaux
+    assert "drop index" not in i
+    assert 'create index concurrently if not exists grain_bocager_geom_gist_2 on "TVB".grain_bocager' in i
 
 
 def test_detection():
@@ -112,6 +125,9 @@ def test_detection():
     assert "geometrytype" not in bimby and "st_makevalid(t.geom) as geom_corrigee" in bimby
     assert "-- reorga_cfg." not in d
     assert "on conflict (schema_nom, table_nom, colonne, cle) where etat = 'detectee' do update" in d
+    # Un refus manuel survit a la detection suivante, sauf si la geometrie d'origine a change.
+    assert "refusee = a.refusee and st_asewkb(a.geom_origine) = st_asewkb(excluded.geom_origine)" in d
+    assert "refusee boolean not null default false" in d
 
 
 def test_correction_interne_seulement():
@@ -121,6 +137,7 @@ def test_correction_interne_seulement():
     assert "t.id = (a.cle ->> 'id')::bigint and t.secteur = (a.cle ->> 'secteur')::character varying(5)" in c
     assert "st_asewkb(t.geom) = st_asewkb(a.geom_origine)" in c
     assert "a.provenance = 'interne'" in c
+    assert "a.corrigeable and not a.refusee" in c
     assert '"TVB"' not in c  # externe
     assert "sans_cle" not in c  # pas de cle
     assert "mv_synthese" not in c  # vue materialisee
@@ -135,6 +152,20 @@ def test_annulation_toutes_provenances():
     assert "update \"TVB\".grain_bocager t set geom = a.geom_origine" in a
     assert "st_asewkb(t.geom) = st_asewkb(a.geom_corrigee)" in a
     assert "set etat = 'annulee'" in a
+
+
+def test_une_transaction_par_table():
+    cat = catalogue()
+    cat.colonnes.append(ColonneGeom("eau_potable", "Canalisation", "geom_trace", "MULTILINESTRING",
+                                    cle=["gid"], types_cle=["integer"]))
+    s = generer(cat, PROVENANCES)
+    for script in (s.corriger, s.annuler):
+        bloc = script[script.index("-- eau_potable.Canalisation.geom\n"):]
+        bloc = bloc[:bloc.index("commit;")]
+        # Les deux colonnes dans la meme transaction, une instruction chacune
+        assert "set geom = " in bloc and "set geom_trace = " in bloc
+        assert "begin;" not in bloc
+    assert s.corriger.count("begin;") == 4  # Canalisation, zone_pression, bimby, plu
 
 
 def test_perimetre():

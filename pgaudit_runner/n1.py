@@ -66,7 +66,8 @@ class ColonneGeom:
 class Catalogue:
     colonnes: list[ColonneGeom]
     noms: dict[str, set[str]] = field(default_factory=dict)        # schéma -> noms de relations pris
-    index_invalides: set[tuple[str, str]] = field(default_factory=set)
+    # (schéma, nom de l'index GiST invalide) -> (table, première colonne)
+    index_invalides: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     mots_cles: set[str] = field(default_factory=set)
 
 
@@ -141,16 +142,17 @@ def _tronquer(texte: str, octets: int) -> str:
     return texte
 
 
-def nom_index(table: str, colonne: str, pris: set[str], invalides: set[str]) -> str:
+def nom_index(table: str, colonne: str, pris: set[str], invalides: dict[str, tuple[str, str]]) -> str:
     """<table>_<colonne>_gist, raccourci avec une empreinte au-delà de 63 octets.
-    Un nom pris par un index invalide (création interrompue) est réutilisé : le
-    script le supprime avant de le recréer."""
+    Un nom pris par un index GiST invalide (création interrompue) sur la même table
+    et la même colonne est réutilisé : le script le supprime avant de le recréer.
+    Un index invalide sur une autre cible garde son nom, comme tout nom pris."""
     base = f"{table}_{colonne}"
     if len(f"{base}_gist".encode("utf-8")) > LONGUEUR_NOM:
         empreinte = hashlib.md5(base.encode("utf-8")).hexdigest()[:8]
         base = f"{_tronquer(base, LONGUEUR_NOM - len('_gist') - 9)}_{empreinte}"
     nom, i = f"{base}_gist", 2
-    while nom in pris and nom not in invalides:
+    while nom in pris and invalides.get(nom) != (table, colonne):
         suffixe = f"_gist_{i}"
         nom, i = f"{_tronquer(base, LONGUEUR_NOM - len(suffixe))}{suffixe}", i + 1
     return nom
@@ -214,7 +216,7 @@ def generer(cat: Catalogue, provenances: Provenances, schema_cfg: str = "reorga_
     for c in colonnes:
         if c.index_spatial:
             continue
-        invalides = {nom for schema, nom in cat.index_invalides if schema == c.schema}
+        invalides = {nom: cible for (schema, nom), cible in cat.index_invalides.items() if schema == c.schema}
         nom = nom_index(c.table, c.colonne, pris.setdefault(c.schema, set()), invalides)
         pris[c.schema].add(nom)
         idx = q.rel(c.schema, nom)
@@ -234,7 +236,8 @@ def generer(cat: Catalogue, provenances: Provenances, schema_cfg: str = "reorga_
         s.nb_index += 1
 
     controle_index = (
-        "-- Index invalides (creation interrompue) : relancer la generation, qui les supprime et les recree.\n"
+        "-- Index invalides (creation interrompue) : relancer la generation, qui supprime et recree\n"
+        "-- ceux de ses index spatiaux. Les autres sont a voir un par un.\n"
         "select n.nspname as schema_nom, c.relname as index_invalide\n"
         "from pg_index x join pg_class c on c.oid = x.indexrelid join pg_namespace n on n.oid = c.relnamespace\n"
         "where not x.indisvalid;\n"
@@ -271,7 +274,8 @@ def generer(cat: Catalogue, provenances: Provenances, schema_cfg: str = "reorga_
 
     detecter = [en_tete + DDL_ANOMALIES.format(schema=q.ident(schema_cfg), table=anomalies,
                                                nom_index=q.ident(f"{TABLE_ANOMALIES}_detectee"))]
-    corriger, annuler = [], []
+    corriger: dict[tuple[str, str], list[str]] = {}
+    annuler: dict[tuple[str, str], list[str]] = {}
     for c in colonnes:
         prov = provenance[(c.schema, c.table)]
         g = f"t.{q.ident(c.colonne)}"
@@ -305,16 +309,15 @@ def generer(cat: Catalogue, provenances: Provenances, schema_cfg: str = "reorga_
             f"on conflict (schema_nom, table_nom, colonne, cle) where etat = 'detectee' do update\n"
             f"set provenance = excluded.provenance, raison = excluded.raison, geom_origine = excluded.geom_origine,\n"
             f"    geom_corrigee = excluded.geom_corrigee, corrigeable = excluded.corrigeable,\n"
+            f"    refusee = a.refusee and st_asewkb(a.geom_origine) = st_asewkb(excluded.geom_origine),\n"
             f"    ecart = excluded.ecart, detectee_le = now();"
         )
         if not c.cle or c.type_objet == "m":
             continue
         cible = q.rel(c.schema, c.table)
         colonne = q.ident(c.colonne)
-        bloc_annuler = (
+        annuler.setdefault((c.schema, c.table), []).append(
             f"{_commentaire(f'{c.nom}.{c.colonne}')}\n"
-            f"begin;\n"
-            f"set local lock_timeout = {lit(lock_timeout)};\n"
             f"with remises as (\n"
             f"    update {cible} t set {colonne} = a.geom_origine\n"
             f"    from {anomalies} a\n"
@@ -323,52 +326,58 @@ def generer(cat: Catalogue, provenances: Provenances, schema_cfg: str = "reorga_
             f"      and st_asewkb({g}) = st_asewkb(a.geom_corrigee)\n"
             f"    returning a.id\n"
             f")\n"
-            f"update {anomalies} a set etat = 'annulee', annulee_le = now() from remises r where a.id = r.id;\n"
-            f"commit;"
+            f"update {anomalies} a set etat = 'annulee', annulee_le = now() from remises r where a.id = r.id;"
         )
-        annuler.append(bloc_annuler)
         if prov != "interne":
             continue
         s.nb_internes += 1
-        corriger.append(
+        corriger.setdefault((c.schema, c.table), []).append(
             f"{_commentaire(f'{c.nom}.{c.colonne}')}\n"
-            f"begin;\n"
-            f"set local lock_timeout = {lit(lock_timeout)};\n"
             f"with corrigees as (\n"
             f"    update {cible} t set {colonne} = a.geom_corrigee\n"
             f"    from {anomalies} a\n"
-            f"    where {filtre(c)} and a.etat = 'detectee' and a.corrigeable and a.provenance = 'interne'\n"
+            f"    where {filtre(c)} and a.etat = 'detectee' and a.corrigeable and not a.refusee\n"
+            f"      and a.provenance = 'interne'\n"
             f"      and {jointure_cle(c)}\n"
             f"      and st_asewkb({g}) = st_asewkb(a.geom_origine)\n"
             f"    returning a.id\n"
             f")\n"
-            f"update {anomalies} a set etat = 'corrigee', corrigee_le = now() from corrigees c where a.id = c.id;\n"
-            f"commit;"
+            f"update {anomalies} a set etat = 'corrigee', corrigee_le = now() from corrigees c where a.id = c.id;"
         )
+
+    def transactions(par_table: dict[tuple[str, str], list[str]]) -> list[str]:
+        """Une transaction par table : toutes ses colonnes sont écrites, ou aucune.
+        Une instruction par colonne, pour qu'une ligne invalide sur deux colonnes
+        reçoive les deux mises à jour."""
+        return [f"begin;\nset local lock_timeout = {lit(lock_timeout)};\n\n" + "\n\n".join(blocs) + "\n\ncommit;"
+                for blocs in par_table.values()]
 
     detecter.append(
         "-- Bilan par provenance : anomalies a l'etat detectee.\n"
         f"select provenance, schema_nom, table_nom, colonne, count(*) as anomalies,\n"
-        f"       count(*) filter (where corrigeable) as corrigeables, max(ecart) as ecart_max\n"
+        f"       count(*) filter (where corrigeable) as corrigeables,\n"
+        f"       count(*) filter (where refusee) as refusees, max(ecart) as ecart_max\n"
         f"from {anomalies}\nwhere etat = 'detectee'\ngroup by 1, 2, 3, 4\norder by 1, 2, 3, 4;"
     )
     s.detecter = "\n\n".join(detecter) + "\n"
     bilan = (
-        "-- Bilan : anomalies internes restantes (non corrigeables, ou geometrie modifiee depuis la detection).\n"
-        f"select schema_nom, table_nom, colonne, etat, corrigeable, count(*) as lignes\n"
+        "-- Bilan : anomalies internes restantes (non corrigeables, refusees, ou geometrie modifiee depuis la detection).\n"
+        f"select schema_nom, table_nom, colonne, etat, corrigeable, refusee, count(*) as lignes\n"
         f"from {anomalies}\nwhere provenance = 'interne' and etat in ('detectee', 'corrigee')\n"
-        f"group by 1, 2, 3, 4, 5\norder by 1, 2, 3, 4, 5;\n"
+        f"group by 1, 2, 3, 4, 5, 6\norder by 1, 2, 3, 4, 5, 6;\n"
     )
+    corriger = transactions(corriger)
     s.corriger = (
         en_tete
         + "-- Correction sur place des geometries invalides de provenance interne. Une transaction par table.\n"
-          "-- Seules les lignes corrigeables dont la geometrie n'a pas change depuis la detection sont ecrites.\n"
-          "-- Les declencheurs de la table s'executent (date de mise a jour, par exemple).\n"
+          "-- Seules les lignes corrigeables, non refusees, dont la geometrie n'a pas change depuis la\n"
+          "-- detection sont ecrites. Les declencheurs de la table s'executent (date de mise a jour, par exemple).\n"
           "-- Avant : relire la table d'anomalies dans QGIS (geom_origine, geom_corrigee, ecart) et passer\n"
-          "-- corrigeable a false pour une correction refusee.\n\n"
+          "-- refusee a true pour une correction refusee.\n\n"
         + "\n\n".join(corriger) + ("\n\n" if corriger else "")
         + bilan
     )
+    annuler = transactions(annuler)
     s.annuler = (
         en_tete
         + "-- Retour a la geometrie d'origine des lignes corrigees, si elles n'ont pas change depuis la correction.\n\n"
@@ -400,6 +409,7 @@ create table if not exists {table} (
     geom_origine geometry not null,
     geom_corrigee geometry,
     corrigeable boolean not null,
+    refusee boolean not null default false,
     ecart numeric,
     etat text not null default 'detectee' check (etat in ('detectee', 'corrigee', 'annulee', 'resolue')),
     detectee_le timestamptz not null default now(),
@@ -413,7 +423,8 @@ comment on table {table} is 'Geometries invalides : reperees, notees, corrigees 
 comment on column {table}.cle is 'Cle primaire de la ligne, ou ctid pour une table sans cle (pas de correction)';
 comment on column {table}.provenance is 'interne : corrigee sur place ; externe : a corriger au rechargement ; a_classer : non corrigee';
 comment on column {table}.geom_corrigee is 'ST_MakeValid ramenee au type de la colonne';
-comment on column {table}.corrigeable is 'Correction non vide, valide, du type de la colonne. A passer a false pour refuser une correction';
+comment on column {table}.corrigeable is 'Correction non vide, valide, du type de la colonne (recalcule a chaque detection)';
+comment on column {table}.refusee is 'A passer a true pour refuser une correction. Garde a la detection suivante tant que la geometrie d''origine ne change pas';
 comment on column {table}.ecart is 'Ecart relatif de surface (polygones) ou de longueur (lignes) entre origine et correction';
 comment on column {table}.etat is 'detectee, corrigee (sur place), annulee (origine remise), resolue (n''est plus invalide)';"""
 
@@ -433,10 +444,10 @@ def charger(conn) -> Catalogue:
         for r in cur.execute((QUERIES_DIR / "geometries.sql").read_text(encoding="utf-8")).fetchall()
     ]
     noms: dict[str, set[str]] = {}
-    invalides: set[tuple[str, str]] = set()
+    invalides: dict[tuple[str, str], tuple[str, str]] = {}
     for r in cur.execute((QUERIES_DIR / "noms.sql").read_text(encoding="utf-8")).fetchall():
         noms.setdefault(r["schema_nom"], set()).add(r["nom"])
-        if r["index_invalide"]:
-            invalides.add((r["schema_nom"], r["nom"]))
+        if r["index_table"]:
+            invalides[(r["schema_nom"], r["nom"])] = (r["index_table"], r["index_colonne"])
     mots_cles = {r["mot"] for r in cur.execute((QUERIES_REORGA / "mots_cles.sql").read_text(encoding="utf-8")).fetchall()}
     return Catalogue(colonnes, noms, invalides, mots_cles)
