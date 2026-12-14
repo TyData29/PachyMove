@@ -343,6 +343,79 @@ def reorga_sql_cmd(host, port, user, service, dbname, schema_cfg, lots, lock_tim
             click.echo(f"  - {a}")
 
 
+@cli.command(name="n1-sql")
+@click.option("--host", default=None, help="Hôte PostgreSQL")
+@click.option("--port", default=None, type=int, help="Port PostgreSQL (défaut : celui du service, sinon 5432)")
+@click.option("--user", default=None, help="Utilisateur PostgreSQL")
+@click.option("--service", default=None, help="Nom de service pg_service.conf")
+@click.option("--dbname", required=True, help="Base à corriger")
+@click.option("--schema", "schema_cfg", default="reorga_cfg", show_default=True,
+              help="Schéma de la table d'anomalies (geometrie_anomalie)")
+@click.option("--provenance", "fichier_provenance", default=None,
+              type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Fichier YAML des provenances (interne, externe). Sans lui, rien n'est corrigé")
+@click.option("--inclure", multiple=True, help="Motif de schéma ou de schéma.table à traiter (répétable, défaut : tout)")
+@click.option("--exclure", multiple=True, help="Motif de schéma ou de schéma.table à laisser (répétable)")
+@click.option("--lock-timeout", default="5s", show_default=True,
+              help="Attente maximale d'un verrou avant l'arrêt du script (ms, s ou min)")
+@click.option(
+    "--output-dir", "output_dir", default="output", show_default=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Dossier des scripts générés",
+)
+def n1_sql_cmd(host, port, user, service, dbname, schema_cfg, fichier_provenance, inclure, exclure,
+               lock_timeout, output_dir: Path) -> None:
+    """Génère les scripts des corrections N1 : index spatiaux et géométries invalides.
+
+    Lit le catalogue, sans rien modifier. Écrit cinq fichiers : index_spatiaux
+    (CREATE INDEX CONCURRENTLY, psql sans -1) et index_spatiaux_annuler ;
+    geometries_detecter (table d'anomalies, aucune donnée modifiée),
+    geometries_corriger (sur place, provenance interne seulement) et
+    geometries_annuler. Les scripts sont à relire puis à passer avec psql.
+    """
+    from . import n1
+
+    try:
+        provenances = n1.lire_provenances(fichier_provenance) if fichier_provenance else n1.Provenances()
+        password = resolve_password(host, port, user, dbname, service=service)
+        with open_connection(host, port, user, dbname, service=service, password=password) as conn:
+            catalogue = n1.charger(conn)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    entete = (
+        f"Corrections N1 de la base {dbname}, generees le {datetime.now():%d/%m/%Y %H:%M} par pgaudit-runner n1-sql\n"
+        f"Table d'anomalies : {schema_cfg}.{n1.TABLE_ANOMALIES} ; provenances : "
+        f"{fichier_provenance.name if fichier_provenance else 'aucune (rien a corriger)'}"
+        + (f"\nInclus : {', '.join(inclure)}" if inclure else "")
+        + (f"\nExclus : {', '.join(exclure)}" if exclure else "")
+    )
+    scripts = n1.generer(catalogue, provenances, schema_cfg, list(inclure), list(exclure), entete, lock_timeout)
+    if scripts.erreurs:
+        click.echo("Aucun script écrit :", err=True)
+        for e in scripts.erreurs:
+            click.echo(f"  - {e}", err=True)
+        raise SystemExit(2)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    base_fichier = re.sub(r"[^\w-]", "_", dbname)
+    for nom, contenu in (("index_spatiaux", scripts.index_spatiaux), ("index_spatiaux_annuler", scripts.index_annuler),
+                         ("geometries_detecter", scripts.detecter), ("geometries_corriger", scripts.corriger),
+                         ("geometries_annuler", scripts.annuler)):
+        chemin = output_dir / f"n1_{base_fichier}_{ts}_{nom}.sql"
+        chemin.write_text(contenu, encoding="utf-8")
+        click.echo(f"Écrit : {chemin}")
+    click.echo(
+        f"{scripts.nb_colonnes} colonne(s) géométrique(s), {scripts.nb_index} index spatial(aux) à créer, "
+        f"{scripts.nb_internes} colonne(s) de provenance interne à corriger."
+    )
+    if scripts.avertissements:
+        click.echo(f"{len(scripts.avertissements)} point(s) à relire :")
+        for a in scripts.avertissements:
+            click.echo(f"  - {a}")
+
+
 def _source(valeur: str) -> tuple[str, str | None]:
     actuel, _, arrivee = valeur.partition("=")
     if not actuel:
