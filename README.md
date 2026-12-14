@@ -125,6 +125,7 @@ La commande lit le catalogue et n'exécute rien. Elle écrit cinq fichiers, à r
 - **Relire avant de corriger** : la table d'anomalies se charge dans QGIS (`geom_origine` et `geom_corrigee`, filtrées sur une table). Trier par `ecart` repère les corrections qui changent beaucoup la forme. Passer `refusee` à `true` refuse une correction.
 - **Table sans clé primaire** : ses anomalies sont notées avec le `ctid`, sans correction possible. Signalée si elle est de provenance interne.
 - **Vue matérialisée** : détectée, jamais corrigée (elle se recalcule).
+- **Verrou** : chaque script commence par `set lock_timeout` (`--lock-timeout`, 5 s par défaut). Une table occupée au-delà de ce délai arrête le script ; il se relance.
 - **Changer une provenance** : modifier le fichier, regénérer, relancer la détection (elle met la provenance à jour).
 - La table d'anomalies et le schéma de `--schema` sont hors périmètre. `--inclure` et `--exclure` (répétables) prennent les mêmes motifs que le fichier de provenance.
 

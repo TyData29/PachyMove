@@ -273,7 +273,8 @@ def generer(cat: Catalogue, provenances: Provenances, schema_cfg: str = "reorga_
         return " and ".join(f"t.{q.ident(k)} = (a.cle ->> {lit(k)})::{t}" for k, t in zip(c.cle, c.types_cle))
 
     detecter = [en_tete + DDL_ANOMALIES.format(schema=q.ident(schema_cfg), table=anomalies,
-                                               nom_index=q.ident(f"{TABLE_ANOMALIES}_detectee"))]
+                                               nom_index=q.ident(f"{TABLE_ANOMALIES}_detectee"),
+                                               lock_timeout=lit(lock_timeout))]
     corriger: dict[tuple[str, str], list[str]] = {}
     annuler: dict[tuple[str, str], list[str]] = {}
     for c in colonnes:
@@ -395,6 +396,8 @@ DDL_ANOMALIES = """\
 
 -- ST_IsValid ecrit une NOTICE par geometrie invalide : la raison est dans la table d'anomalies.
 set client_min_messages = warning;
+-- Une table occupee au-dela de ce delai arrete le script. Les tables deja lues restent notees.
+set lock_timeout = {lock_timeout};
 
 create schema if not exists {schema};
 

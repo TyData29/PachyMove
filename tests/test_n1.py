@@ -128,6 +128,7 @@ def test_detection():
     # Un refus manuel survit a la detection suivante, sauf si la geometrie d'origine a change.
     assert "refusee = a.refusee and st_asewkb(a.geom_origine) = st_asewkb(excluded.geom_origine)" in d
     assert "refusee boolean not null default false" in d
+    assert d.index("set lock_timeout = '5s';") < d.index("create schema if not exists")
 
 
 def test_correction_interne_seulement():
